@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Build a self-contained uncompressed newc initramfs containing Debian glibc,
+busybox, unmodified NVIDIA 620.85.02 ARM64 Vulkan .so libraries, and either:
+  - default (M1B): test_m1_guest + libnv_ioctl_trace.so
+  - --gpu   (M2):  nvidia.ko + gsp_ga10x.bin firmware + test_m2_gpu (NO shims!)"""
+import os
+import stat
+import sys
+from pathlib import Path
+
+PROJ      = Path("/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd")
+ROOTFS    = PROJ / "linux-guest" / "rootfs"
+VENDOR    = PROJ / "vendor" / "nv620"
+MODULES   = PROJ / "linux-guest" / "modules"
+FIRMWARE  = PROJ / "linux-guest" / "firmware"
+GUEST_M1  = PROJ / "build" / "test_m1_guest"
+GUEST_M2  = PROJ / "build" / "test_m2_gpu"
+GUEST_M3  = PROJ / "build" / "test_m3_vk_linux"
+GUEST_D3D12 = PROJ / "build" / "test_vkd3d_guest.stripped"
+GUEST_VKD = PROJ / "build" / "nvidia-vkd"
+
+INIT_M1B = b"""#!/bin/sh
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu
+export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libnv_ioctl_trace.so
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/busybox mkdir -p /tmp
+/bin/test_m1_guest
+RC=$?
+echo "[init] test_m1_guest exited with RC=$RC"
+/bin/busybox sync
+/bin/busybox poweroff -f
+"""
+
+INIT_M2_GPU = b"""#!/bin/sh
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/busybox mkdir -p /tmp /dev/shm
+/bin/busybox mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+
+echo "[init] PCI devices:"
+for d in /sys/bus/pci/devices/*; do
+    if [ -e "$d/vendor" ]; then
+        echo "  $d: $(/bin/busybox cat $d/vendor):$(/bin/busybox cat $d/device) irq=$(/bin/busybox cat $d/irq)"
+    fi
+done
+
+# Load kernel dependencies (if any) then real open-gpu-kernel-modules nvidia.ko
+for dep in /lib/modules/deps/*.ko; do
+    if [ -f "$dep" ]; then
+        echo "[init] insmod $dep"
+        /bin/busybox insmod "$dep" || echo "[init] WARN: insmod $dep failed"
+    fi
+done
+
+echo "[init] Loading open-gpu-kernel-modules 620.85.02 nvidia.ko ..."
+/bin/busybox insmod /lib/modules/nvidia.ko NVreg_OpenRmEnableUnsupportedGpus=1 NVreg_EnableGpuFirmware=1 NVreg_EnablePCIERelaxedOrderingMode=1
+RC_INS=$?
+echo "[init] insmod nvidia.ko -> RC=$RC_INS"
+
+# Ensure /dev/nvidiactl and /dev/nvidia0 char nodes exist
+[ -e /dev/nvidiactl ] || /bin/busybox mknod -m 666 /dev/nvidiactl c 195 255
+[ -e /dev/nvidia0 ]   || /bin/busybox mknod -m 666 /dev/nvidia0   c 195 0
+
+if [ -f /proc/driver/nvidia/version ]; then
+    echo "[init] /proc/driver/nvidia/version:"
+    /bin/busybox cat /proc/driver/nvidia/version
+fi
+if [ -f /proc/driver/nvidia/gpus/0000:00:01.0/information ]; then
+    echo "[init] /proc/driver/nvidia/gpus/0000:00:01.0/information:"
+    /bin/busybox cat /proc/driver/nvidia/gpus/0000:00:01.0/information
+fi
+
+RC=1
+if [ "$RC_INS" = "0" ]; then
+    echo "[init] Online CPUs: $(/bin/busybox grep -c '^processor' /proc/cpuinfo), MemTotal: $(/bin/busybox grep '^MemTotal' /proc/meminfo)"
+    echo "[init] PCI 0000:00:01.0 resource:"
+    /bin/busybox head -n 6 /sys/bus/pci/devices/0000:00:01.0/resource 2>/dev/null || true
+    if [ -x /bin/test_vkd3d_guest ]; then
+        /bin/busybox insmod /lib/modules/nvbridge.ko 2>/dev/null || true
+        if [ -f /lib/modules/nvidia-uvm.ko ]; then
+            /bin/busybox insmod /lib/modules/nvidia-uvm.ko || true
+            UVM_MAJ=$(/bin/busybox awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+            if [ -n "$UVM_MAJ" ]; then
+                [ -e /dev/nvidia-uvm ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJ" 0
+                [ -e /dev/nvidia-uvm-tools ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1
+            fi
+        fi
+        export VKD3D_DEBUG=info
+        /bin/test_vkd3d_guest
+        RC=$?
+        /bin/busybox rmmod nvidia-uvm 2>/dev/null || true
+    elif [ -x /bin/test_m3_vk ]; then
+        /bin/test_m3_vk
+        RC=$?
+    else
+        /bin/test_m2_gpu
+        RC=$?
+    fi
+fi
+echo "[init] GPU guest test exited with RC=$RC"
+
+# Cleanly unload nvidia.ko so GSP-RM halts before DART RAM teardown
+/bin/busybox rmmod nvidia 2>/dev/null || true
+/bin/busybox sync
+/bin/busybox poweroff -f
+"""
+
+INIT_VKD_DAEMON = b"""#!/bin/sh
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu
+export __GL_SHADER_DISK_CACHE=1
+export __GL_SHADER_DISK_CACHE_SIZE=1073741824
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+export __GL_SHADER_DISK_CACHE_PATH=/tmp/nv_glcache
+export MALLOC_ARENA_MAX=2
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/busybox mkdir -p /tmp /tmp/nv_glcache /dev/shm
+/bin/busybox mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+
+/bin/busybox insmod /lib/modules/nvbridge.ko
+for dep in /lib/modules/deps/*.ko; do
+    [ -f "$dep" ] && /bin/busybox insmod "$dep"
+done
+/bin/busybox insmod /lib/modules/nvidia.ko NVreg_OpenRmEnableUnsupportedGpus=1 NVreg_EnableGpuFirmware=1 NVreg_EnablePCIERelaxedOrderingMode=1
+RC_INS=$?
+[ -e /dev/nvidiactl ] || /bin/busybox mknod -m 666 /dev/nvidiactl c 195 255
+[ -e /dev/nvidia0 ]   || /bin/busybox mknod -m 666 /dev/nvidia0   c 195 0
+if [ "$RC_INS" = "0" ] && [ -f /lib/modules/nvidia-uvm.ko ]; then
+    /bin/busybox insmod /lib/modules/nvidia-uvm.ko || echo "[init] WARN: insmod nvidia-uvm.ko failed"
+    UVM_MAJ=$(/bin/busybox awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+    if [ -n "$UVM_MAJ" ]; then
+        [ -e /dev/nvidia-uvm ]       || /bin/busybox mknod -m 666 /dev/nvidia-uvm       c "$UVM_MAJ" 0
+        [ -e /dev/nvidia-uvm-tools ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1
+        echo "[init] nvidia-uvm ready (major=$UVM_MAJ)"
+    fi
+fi
+
+# Reclaim ~160 MiB of DART RAM from loaded firmware & module copies in ramfs
+/bin/busybox rm -rf /lib/firmware/nvidia /lib/modules
+
+echo "[init] Online CPUs: $(/bin/busybox grep -c '^processor' /proc/cpuinfo), $(/bin/busybox grep '^MemAvailable' /proc/meminfo), $(/bin/busybox grep '^CmaFree' /proc/meminfo)"
+echo "[init] CPU $(/bin/busybox grep -m1 '^Features' /proc/cpuinfo)"
+RC=1
+if [ "$RC_INS" = "0" ]; then
+    /bin/nvidia-vkd
+    RC=$?
+fi
+echo "[init] nvidia-vkd exited with RC=$RC"
+
+/bin/busybox rmmod nvidia-uvm 2>/dev/null || true
+/bin/busybox rmmod nvidia 2>/dev/null || true
+/bin/busybox rmmod nvbridge 2>/dev/null || true
+/bin/busybox sync
+/bin/busybox poweroff -f
+"""
+
+def pad4(n: int) -> int:
+    return (4 - (n % 4)) % 4
+
+class CpioBuilder:
+    def __init__(self, out_path: Path):
+        self.f = out_path.open("wb")
+        self.ino = 1
+        self.seen = set()
+
+    def _write_entry(self, name: str, mode: int, data: bytes = b"", rdev_maj: int = 0, rdev_min: int = 0):
+        name = name.lstrip("/")
+        if not name or name in self.seen:
+            return
+        self.seen.add(name)
+        name_b = name.encode("utf-8") + b"\x00"
+        nlink = 2 if stat.S_ISDIR(mode) else 1
+        hdr = (
+            f"070701"
+            f"{self.ino:08x}"
+            f"{mode:08x}"
+            f"{0:08x}{0:08x}"
+            f"{nlink:08x}"
+            f"{0:08x}"
+            f"{len(data):08x}"
+            f"{0:08x}{0:08x}"
+            f"{rdev_maj:08x}{rdev_min:08x}"
+            f"{len(name_b):08x}"
+            f"{0:08x}"
+        ).encode("ascii")
+        self.ino += 1
+        self.f.write(hdr)
+        self.f.write(name_b)
+        self.f.write(b"\x00" * pad4(len(hdr) + len(name_b)))
+        if data:
+            self.f.write(data)
+            self.f.write(b"\x00" * pad4(len(data)))
+
+    def ensure_dirs(self, path: str):
+        parts = path.strip("/").split("/")
+        cur = ""
+        for p in parts:
+            if not p:
+                continue
+            cur = f"{cur}/{p}" if cur else p
+            self._write_entry(cur, stat.S_IFDIR | 0o755)
+
+    def add_dir(self, path: str, mode: int = 0o755):
+        self.ensure_dirs(path)
+
+    def add_file(self, path: str, data: bytes, mode: int = 0o644):
+        parent = str(Path(path).parent)
+        if parent not in (".", "/"):
+            self.ensure_dirs(parent)
+        self._write_entry(path, stat.S_IFREG | mode, data)
+
+    def add_symlink(self, path: str, target: str):
+        parent = str(Path(path).parent)
+        if parent not in (".", "/"):
+            self.ensure_dirs(parent)
+        self._write_entry(path, stat.S_IFLNK | 0o777, target.encode("utf-8"))
+
+    def add_tree(self, src_root: Path):
+        for dirpath, dirnames, filenames in os.walk(src_root):
+            rel_dir = Path(dirpath).relative_to(src_root)
+            if str(rel_dir) != ".":
+                parts = rel_dir.parts
+                if any(x in parts for x in ("doc", "man", "locale", "gconv", "lintian", "bug", "menu")):
+                    dirnames[:] = []
+                    continue
+                self.add_dir(str(rel_dir))
+            for fn in filenames:
+                fp = Path(dirpath) / fn
+                rel = str(fp.relative_to(src_root))
+                st = os.lstat(fp)
+                if stat.S_ISLNK(st.st_mode):
+                    self.add_symlink(rel, os.readlink(fp))
+                elif stat.S_ISREG(st.st_mode):
+                    mode = st.st_mode & 0o777
+                    self.add_file(rel, fp.read_bytes(), mode)
+
+    def finish(self):
+        self._write_entry("TRAILER!!!", 0)
+        self.f.close()
+
+def main():
+    gpu_mode = ("--gpu" in sys.argv[1:])
+    daemon_mode = ("--daemon" in sys.argv[1:])
+    d3d12_test = ("--d3d12-test" in sys.argv[1:])
+    if daemon_mode or d3d12_test:
+        gpu_mode = True
+    out_cpio = PROJ / "build" / ("initrd_vkd.cpio" if daemon_mode else ("initrd_gpu.cpio" if gpu_mode else "initrd.cpio"))
+    out_cpio.parent.mkdir(parents=True, exist_ok=True)
+    cb = CpioBuilder(out_cpio)
+
+    for d in ("bin", "sbin", "dev", "proc", "sys", "tmp", "lib", "lib/aarch64-linux-gnu",
+              "lib/modules", "lib/modules/deps", "lib/firmware/nvidia/620.85.02",
+              "usr", "usr/bin", "usr/lib", "usr/lib/aarch64-linux-gnu", "etc"):
+        cb.add_dir(d)
+
+    cb.add_tree(ROOTFS)
+
+    if (ROOTFS / "bin" / "busybox").exists():
+        cb.add_symlink("bin/sh", "busybox")
+    elif (ROOTFS / "usr" / "bin" / "busybox").exists():
+        cb.add_symlink("bin/busybox", "/usr/bin/busybox")
+        cb.add_symlink("bin/sh", "/usr/bin/busybox")
+
+    if (ROOTFS / "lib" / "aarch64-linux-gnu" / "ld-linux-aarch64.so.1").exists():
+        cb.add_symlink("lib/ld-linux-aarch64.so.1", "aarch64-linux-gnu/ld-linux-aarch64.so.1")
+    elif (ROOTFS / "usr" / "lib" / "aarch64-linux-gnu" / "ld-linux-aarch64.so.1").exists():
+        cb.add_symlink("lib/ld-linux-aarch64.so.1", "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1")
+
+    # Add all unmodified NVIDIA 620.85.02 ARM64 libraries + GLVND EGL vendor JSON
+    nv_libs = sorted(p for p in VENDOR.iterdir() if ".so" in p.name)
+    for so in nv_libs:
+        if not (daemon_mode or d3d12_test) and (so.name.startswith("libcuda") or "ptxjitcompiler" in so.name):
+            continue
+        cb.add_file(f"usr/lib/aarch64-linux-gnu/{so.name}", so.read_bytes(), 0o755)
+    cb.add_symlink("usr/lib/aarch64-linux-gnu/libGLX_nvidia.so.0", "libGLX_nvidia.so.620.85.02")
+    cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL_nvidia.so.0", "libEGL_nvidia.so.620.85.02")
+    cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL.so.1", "libEGL.so.1.1.0")
+    if (daemon_mode or d3d12_test) and (VENDOR / "libcuda.so.620.85.02").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so.1", "libcuda.so.620.85.02")
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so", "libcuda.so.1")
+    if (daemon_mode or d3d12_test) and (VENDOR / "libnvidia-ptxjitcompiler.so.620.85.02").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so.1", "libnvidia-ptxjitcompiler.so.620.85.02")
+    if daemon_mode and (VENDOR / "libnvidia-ml.so.620.85.02").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1", "libnvidia-ml.so.620.85.02")
+    if (VENDOR / "10_nvidia.json").exists():
+        cb.add_file("usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+                    (VENDOR / "10_nvidia.json").read_bytes(), 0o644)
+
+    if gpu_mode:
+        kos = ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko") if (daemon_mode or d3d12_test) else ("nvbridge.ko", "nvidia.ko", "nvidia-modeset.ko")
+        for ko in kos:
+            p = MODULES / ko
+            if p.exists():
+                cb.add_file(f"lib/modules/{ko}", p.read_bytes(), 0o644)
+        deps_dir = MODULES / "deps"
+        if deps_dir.exists():
+            for dep in sorted(deps_dir.glob("*.ko")):
+                cb.add_file(f"lib/modules/deps/{dep.name}", dep.read_bytes(), 0o644)
+        for fw in ("gsp_ga10x.bin", "ucodes_ga10x.bin"):
+            fp = FIRMWARE / fw
+            if fp.exists():
+                cb.add_file(f"lib/firmware/nvidia/620.85.02/{fw}", fp.read_bytes(), 0o644)
+        if daemon_mode:
+            cb.add_file("bin/nvidia-vkd", GUEST_VKD.read_bytes(), 0o755)
+            cb.add_file("init", INIT_VKD_DAEMON, 0o755)
+        else:
+            cb.add_file("bin/test_m2_gpu", GUEST_M2.read_bytes(), 0o755)
+            if ("--d3d12-test" in sys.argv[1:]) and GUEST_D3D12.exists():
+                cb.add_file("bin/test_vkd3d_guest", GUEST_D3D12.read_bytes(), 0o755)
+            elif ("--m3" in sys.argv[1:]) and GUEST_M3.exists():
+                cb.add_file("bin/test_m3_vk", GUEST_M3.read_bytes(), 0o755)
+            cb.add_file("init", INIT_M2_GPU, 0o755)
+    else:
+        cb.add_file("usr/lib/aarch64-linux-gnu/libnv_ioctl_trace.so",
+                    (PROJ / "build" / "libnv_ioctl_trace.so").read_bytes(), 0o755)
+        cb.add_file("bin/test_m1_guest", GUEST_M1.read_bytes(), 0o755)
+        cb.add_file("init", INIT_M1B, 0o755)
+
+    cb.finish()
+    raw_sz = out_cpio.stat().st_size
+    if daemon_mode or d3d12_test:
+        import subprocess
+        zst_tmp = out_cpio.with_suffix(".cpio.zst")
+        subprocess.run(["zstd", "-1", "-f", "-q", "-T0", str(out_cpio), "-o", str(zst_tmp)], check=True)
+        zst_tmp.replace(out_cpio)
+        print(f"[build_initrd] Wrote {out_cpio} ({out_cpio.stat().st_size / (1024*1024):.2f} MiB zstd, raw={raw_sz / (1024*1024):.2f} MiB, gpu={gpu_mode})")
+    else:
+        print(f"[build_initrd] Wrote {out_cpio} ({raw_sz / (1024*1024):.2f} MiB, gpu={gpu_mode})")
+
+if __name__ == "__main__":
+    main()

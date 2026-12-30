@@ -1,0 +1,16 @@
+[binaries]
+c = '/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vm/vkd3d-cross/zig-cc-aarch64'
+cpp = '/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vm/vkd3d-cross/zig-cxx-aarch64'
+ar = '/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vm/vkd3d-cross/zig-ar'
+widl = '/Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vkd3d-arm64-offload/build/tools/widl'
+glslangValidator = '/opt/homebrew/bin/glslangValidator'
+
+[built-in options]
+c_args = ['-O2', '-Wno-deprecated-declarations']
+cpp_args = ['-O2', '-Wno-deprecated-declarations']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'

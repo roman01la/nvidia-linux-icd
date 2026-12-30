@@ -1,0 +1,29 @@
+# macOS / editor files
+.DS_Store
+*.swp
+*~
+**/__pycache__/
+
+# Build outputs & test artifacts
+/build/
+/vendor/
+*.bmp
+*.cpio
+*.dtb
+*.log
+*.o
+*.so
+*.dylib
+*.a
+
+# Downloaded / built Linux guest images, rootfs, headers, and upstream kernel-open
+/linux-guest/*
+!/linux-guest/nvbridge/
+/linux-guest/nvbridge/*.ko
+/linux-guest/nvbridge/*.o
+/linux-guest/nvbridge/*.mod
+/linux-guest/nvbridge/*.mod.c
+/linux-guest/nvbridge/.*.cmd
+/linux-guest/nvbridge/.module-common.o
+/linux-guest/nvbridge/Module.symvers
+/linux-guest/nvbridge/modules.order

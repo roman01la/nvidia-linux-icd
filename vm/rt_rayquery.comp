@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) buffer OutBuf { vec4 res[4]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec3 origins[4] = vec3[4](
+        vec3(0.2, 0.2, -1.0),
+        vec3(0.1, 0.7, -1.0),
+        vec3(0.8, 0.8, -1.0),
+        vec3(-0.5, 0.5, -1.0)
+    );
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0xFF, origins[i], 0.001, vec3(0.0, 0.0, 1.0), 10.0);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        res[i] = vec4(1.0, t, b.x, b.y);
+    } else {
+        res[i] = vec4(0.0, -1.0, 0.0, 0.0);
+    }
+}

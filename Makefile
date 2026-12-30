@@ -1,0 +1,105 @@
+CC = clang
+ZIG ?= /Users/romanliutikov/.local/share/mise/installs/zig/0.17.1/bin/zig
+KEXT_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/nvgpu-apple-kext
+MESA_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/mesa-nvk-macos
+THUNK_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vk-arm64-thunk
+D3D12_PROXY_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/win-stack/d3d12-vm-proxy
+VKD3D_SRC = /Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vkd3d-arm64-offload/build/vkd3d-proton-src
+VKD3D_ARM64 = $(BUILD)/vkd3d-arm64-linux
+
+BUILD = build
+
+all: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/test_m1_guest $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos $(BUILD)/libnv_ioctl_trace.so
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+# Hypervisor.framework ARM64 Linux Micro-VM + RTX 5070 passthrough + AF_UNIX NVK_VKD daemon relay
+$(BUILD)/nv-vm: vm/nv_vm.c vm/nv_vm_daemon.c vm/nv_vm_daemon.h vm/nv_bridge_proto.h vm/nv_vm.entitlements $(KEXT_ROOT)/userspace/nvgpu_client.c | $(BUILD)
+	$(CC) -arch arm64 -O2 -Wall -Wextra -Wno-unused-function \
+	  -Ivm -I$(THUNK_ROOT) -I$(KEXT_ROOT)/userspace -I$(KEXT_ROOT)/include \
+	  vm/nv_vm.c vm/nv_vm_daemon.c $(KEXT_ROOT)/userspace/nvgpu_client.c \
+	  -framework Hypervisor -framework IOKit -framework CoreFoundation -lpthread -o $@
+	codesign -f -s - --entitlements vm/nv_vm.entitlements $@
+
+$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end \
+	  -DVK_ENABLE_BETA_EXTENSIONS \
+	  -Ivm -Ilinux-guest/nvbridge -I$(D3D12_PROXY_ROOT) -I$(THUNK_ROOT) -I$(THUNK_ROOT)/build/gen -I$(MESA_ROOT)/include -I$(MESA_ROOT)/src/vulkan/wsi \
+	  vm/nvidia_vkd.c -o $(BUILD)/nvidia_vkd.o
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers \
+	  -Ivm -I$(D3D12_PROXY_ROOT) -I$(VKD3D_ARM64)/include -I$(VKD3D_SRC)/include -I$(VKD3D_ARM64)/libs/vkd3d-common/libvkd3d_common.a.p -I$(VKD3D_SRC)/khronos/Vulkan-Headers/include -I$(MESA_ROOT)/src/vulkan/wsi \
+	  vm/d3d12_vkd.c -o $(BUILD)/d3d12_vkd.o
+	$(ZIG) c++ -target aarch64-linux-gnu.2.36 -O2 -s \
+	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o \
+	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/main.c.o \
+	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/debug.c.o \
+	  -Wl,--start-group \
+	  $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a \
+	  $(VKD3D_ARM64)/libs/vkd3d-shader/libvkd3d-shader.a \
+	  $(VKD3D_ARM64)/libs/vkd3d-common/libvkd3d_common.a \
+	  $(VKD3D_ARM64)/subprojects/dxil-spirv/libdxil-spirv.a \
+	  $(VKD3D_ARM64)/subprojects/dxil-spirv/libdxbc_spv_module.a \
+	  $(VKD3D_ARM64)/subprojects/dxil-spirv/subprojects/dxbc-spirv/libdxbc_spv.a \
+	  -Wl,--end-group \
+	  -ldl -lm -lpthread -o $@
+
+$(BUILD)/m3_shaders.h: vm/gen_m3_shaders.py | $(BUILD)
+	python3 vm/gen_m3_shaders.py $@
+
+$(BUILD)/test_m1_guest: vm/test_m1_guest.c | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 $< -ldl -lpthread -o $@
+
+$(BUILD)/test_m2_gpu: vm/test_m2_gpu.c | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 $< -ldl -lpthread -o $@
+
+$(BUILD)/test_m3_vk_linux: vm/test_m3_vk.c $(BUILD)/m3_shaders.h | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -Wall -Wextra \
+	  -I$(MESA_ROOT)/include -I$(BUILD) vm/test_m3_vk.c -ldl -lm -lpthread -o $@
+
+$(BUILD)/test_m3_vk_macos: vm/test_m3_vk.c $(BUILD)/m3_shaders.h | $(BUILD)
+	$(CC) -arch arm64 -O2 -Wall -Wextra \
+	  -I$(MESA_ROOT)/include -I$(BUILD) vm/test_m3_vk.c -ldl -lm -lpthread -o $@
+
+$(BUILD)/libnv_ioctl_trace.so: vm/nv_ioctl_trace.c | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -shared -fPIC -O2 $< -ldl -o $@
+
+$(BUILD)/initrd.cpio: $(BUILD)/test_m1_guest $(BUILD)/libnv_ioctl_trace.so vm/build_initrd.py
+	python3 vm/build_initrd.py
+
+$(BUILD)/nv_vm.dtb: $(BUILD)/initrd.cpio vm/gen_dtb.py
+	python3 vm/gen_dtb.py $(BUILD)/initrd.cpio $@
+
+$(BUILD)/initrd_gpu.cpio: $(BUILD)/test_m2_gpu vm/build_initrd.py linux-guest/modules/nvidia.ko
+	python3 vm/build_initrd.py --gpu
+
+$(BUILD)/nv_vm_gpu.dtb: $(BUILD)/initrd_gpu.cpio vm/gen_dtb.py
+	python3 vm/gen_dtb.py $(BUILD)/initrd_gpu.cpio $@ --gpu
+
+$(BUILD)/initrd_m3.cpio: $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux vm/build_initrd.py linux-guest/modules/nvidia.ko
+	python3 vm/build_initrd.py --gpu --m3 && mv $(BUILD)/initrd_gpu.cpio $@
+
+$(BUILD)/nv_vm_m3.dtb: $(BUILD)/initrd_m3.cpio vm/gen_dtb.py
+	python3 vm/gen_dtb.py $(BUILD)/initrd_m3.cpio $@ --gpu
+
+$(BUILD)/initrd_vkd.cpio: $(BUILD)/nvidia-vkd vm/build_initrd.py linux-guest/modules/nvidia.ko linux-guest/modules/nvbridge.ko
+	python3 vm/build_initrd.py --daemon
+
+$(BUILD)/nv_vm_vkd.dtb: $(BUILD)/initrd_vkd.cpio vm/gen_dtb.py
+	python3 vm/gen_dtb.py $(BUILD)/initrd_vkd.cpio $@ --gpu
+
+test-vm: $(BUILD)/nv-vm $(BUILD)/nv_vm.dtb $(BUILD)/initrd.cpio
+	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm.dtb $(BUILD)/initrd.cpio
+
+test-gpu: $(BUILD)/nv-vm $(BUILD)/nv_vm_gpu.dtb $(BUILD)/initrd_gpu.cpio
+	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm_gpu.dtb $(BUILD)/initrd_gpu.cpio --gpu
+
+test-m3: $(BUILD)/nv-vm $(BUILD)/nv_vm_m3.dtb $(BUILD)/initrd_m3.cpio
+	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm_m3.dtb $(BUILD)/initrd_m3.cpio --gpu
+
+daemon-assets: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/nv_vm_vkd.dtb $(BUILD)/initrd_vkd.cpio
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all daemon-assets test-vm test-gpu test-m3 clean
