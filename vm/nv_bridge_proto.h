@@ -91,7 +91,8 @@ struct nv_bridge_ctrl_hdr {
     volatile uint32_t ring_active;     /* 1 when SPSC ring is mapped by a Wine device */
     volatile uint32_t chan_mask;       /* atomic bitmask of busy channels 0..15 (shared host + Wine!) */
     volatile uint32_t guest_wake_mask; /* atomic bitmask of channels to wake in guest IRQ handler */
-    uint32_t          _pad[11];
+    volatile uint32_t prof_flags;      /* bit 0: NV_D3D12_PROF enabled from host */
+    uint32_t          _pad[10];
 };
 
 /* Optional zero-cost live GPU telemetry published at g_ctrl_shm + NV_BRIDGE_HUD_OFF.

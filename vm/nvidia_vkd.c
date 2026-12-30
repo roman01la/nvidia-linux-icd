@@ -69,6 +69,9 @@ static uint64_t g_stat_ring_busy_ticks[NVK_VKD_TOTAL_RING_SLOTS];
 uint64_t nv_vkd_slot15_busy_ticks(void) {
    return __atomic_load_n(&g_stat_ring_busy_ticks[15], __ATOMIC_RELAXED);
 }
+bool nv_vkd_prof_enabled(void) {
+   return g_ctrl && (__atomic_load_n(&g_ctrl->prof_flags, __ATOMIC_RELAXED) & 1U) != 0U;
+}
 const uint32_t *nv_vkd_wsi_pack422_spv(size_t *out_bytes) {
    if (out_bytes) *out_bytes = sizeof(wsi_pack_ycocg422_spv);
    return wsi_pack_ycocg422_spv;
