@@ -1,9 +1,12 @@
+[constants]
+cross_dir = '@DIRNAME@'
+
 [binaries]
-c = '/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vm/vkd3d-cross/zig-cc-aarch64'
-cpp = '/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vm/vkd3d-cross/zig-cxx-aarch64'
-ar = '/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vm/vkd3d-cross/zig-ar'
-widl = '/Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vkd3d-arm64-offload/build/tools/widl'
-glslangValidator = '/opt/homebrew/bin/glslangValidator'
+c = cross_dir / 'zig-cc-aarch64'
+cpp = cross_dir / 'zig-cxx-aarch64'
+ar = cross_dir / 'zig-ar'
+widl = cross_dir / '../../../win-stack/vkd3d-arm64-offload/build/tools/widl'
+glslangValidator = 'glslangValidator'
 
 [built-in options]
 c_args = ['-O2', '-Wno-deprecated-declarations']

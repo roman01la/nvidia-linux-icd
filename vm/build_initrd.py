@@ -8,7 +8,7 @@ import stat
 import sys
 from pathlib import Path
 
-PROJ      = Path("/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd")
+PROJ      = Path(__file__).resolve().parent.parent
 ROOTFS    = PROJ / "linux-guest" / "rootfs"
 VENDOR    = PROJ / "vendor" / "nv620"
 MODULES   = PROJ / "linux-guest" / "modules"

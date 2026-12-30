@@ -32,7 +32,7 @@
 
 #ifndef DEFAULT_ICD_LIB
 #ifdef __APPLE__
-#define DEFAULT_ICD_LIB "/Users/romanliutikov/.gemini/antigravity/scratch/mesa-nvk-macos/build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib"
+#define DEFAULT_ICD_LIB "../mesa-nvk-macos/build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib"
 #else
 #define DEFAULT_ICD_LIB "libGLX_nvidia.so.0"
 #endif

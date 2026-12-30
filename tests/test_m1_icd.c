@@ -53,7 +53,7 @@ typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance instance, uint32_t
 
 int main(int argc, char **argv) {
     const char *lib_dir = (argc > 1) ? argv[1]
-        : "/Users/romanliutikov/.gemini/antigravity/scratch/nvidia-linux-icd/vendor/nv620";
+        : (getenv("NV_VENDOR_DIR") ? getenv("NV_VENDOR_DIR") : "vendor/nv620");
 
     printf("=== Milestone 1 Gate: Native ARM64 macOS Load of NVIDIA 620.85.02 Linux Vulkan ICD ===\n");
     nv_linux_shim_init();

@@ -130,7 +130,7 @@ static VkResult make_buf(VkDevice dev, const VkPhysicalDeviceMemoryProperties *m
 
 int main(void) {
    const char *icd_path = getenv("THUNK_DYLIB");
-   if (!icd_path) icd_path = "/Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vk-arm64-thunk/build/libvulkan_nouveau_thunk.dylib";
+   if (!icd_path) icd_path = "../win-stack/vk-arm64-thunk/build/libvulkan_nouveau_thunk.dylib";
    void *lib = dlopen(icd_path, RTLD_NOW);
    if (!lib) { fprintf(stderr, "dlopen(%s): %s\n", icd_path, dlerror()); return 1; }
    PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");

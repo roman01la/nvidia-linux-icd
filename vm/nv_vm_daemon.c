@@ -18,6 +18,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libgen.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -87,9 +90,21 @@ _Static_assert(offsetof(struct nv_bridge_chan_hdr, host_sleeping) == offsetof(st
 static void load_vkd3d_shader_lib(void) {
     const char *env = getenv("NVK_VKD_VKD3D_SHADER_LIB");
     if (env && strcmp(env, "/nonexistent") == 0) return;
+    char rel_buf[PATH_MAX] = {0};
+    char exe_buf[PATH_MAX] = {0};
+    uint32_t exe_sz = sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
+        char real_exe[PATH_MAX] = {0};
+        const char *ep = realpath(exe_buf, real_exe) ? real_exe : exe_buf;
+        char dir_tmp[PATH_MAX];
+        snprintf(dir_tmp, sizeof(dir_tmp), "%s", ep);
+        char *bdir = dirname(dir_tmp);
+        snprintf(rel_buf, sizeof(rel_buf), "%s/../../win-stack/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib", bdir);
+    }
     const char *candidates[] = {
         env,
-        "/Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib",
+        rel_buf[0] ? rel_buf : NULL,
+        "../win-stack/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib",
     };
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
         if (!candidates[i] || !candidates[i][0]) continue;

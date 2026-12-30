@@ -1,10 +1,11 @@
 CC = clang
-ZIG ?= /Users/romanliutikov/.local/share/mise/installs/zig/0.17.1/bin/zig
-KEXT_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/nvgpu-apple-kext
-MESA_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/mesa-nvk-macos
-THUNK_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vk-arm64-thunk
-D3D12_PROXY_ROOT = /Users/romanliutikov/.gemini/antigravity/scratch/win-stack/d3d12-vm-proxy
-VKD3D_SRC = /Users/romanliutikov/.gemini/antigravity/scratch/win-stack/vkd3d-arm64-offload/build/vkd3d-proton-src
+ZIG ?= $(or $(shell command -v zig 2>/dev/null),$(lastword $(wildcard $(HOME)/.local/share/mise/installs/zig/*/bin/zig)),zig)
+KEXT_ROOT ?= $(abspath ../nvgpu-apple-kext)
+MESA_ROOT ?= $(abspath ../mesa-nvk-macos)
+WIN_STACK_ROOT ?= $(abspath ../win-stack)
+THUNK_ROOT ?= $(WIN_STACK_ROOT)/vk-arm64-thunk
+D3D12_PROXY_ROOT ?= $(WIN_STACK_ROOT)/d3d12-vm-proxy
+VKD3D_SRC ?= $(WIN_STACK_ROOT)/vkd3d-arm64-offload/build/vkd3d-proton-src
 VKD3D_ARM64 = $(BUILD)/vkd3d-arm64-linux
 
 BUILD = build
