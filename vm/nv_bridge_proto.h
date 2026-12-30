@@ -94,4 +94,29 @@ struct nv_bridge_ctrl_hdr {
     uint32_t          _pad[11];
 };
 
+/* Optional zero-cost live GPU telemetry published at g_ctrl_shm + NV_BRIDGE_HUD_OFF.
+ * Only updated at 500 ms cadence when a host HUD client increments hud_active > 0. */
+#define NV_BRIDGE_HUD_OFF      0x00001000U
+#define NV_HUD_MAGIC           0x4E564844U /* "NVHD" */
+
+struct nv_hud_gpu_stats {
+    volatile uint32_t magic;            /* NV_HUD_MAGIC once initialized */
+    volatile uint32_t seq;              /* seqlock: odd = writing, even = stable */
+    volatile uint32_t hud_active;       /* host refcount > 0 enables 500 ms NVML poll */
+    uint32_t          gpu_util_pct;     /* 0..100 */
+    uint32_t          mem_util_pct;     /* 0..100 */
+    uint32_t          temp_c;           /* GPU die temp in C */
+    uint32_t          power_mw;         /* board power in mW */
+    uint32_t          gpc_mhz;          /* graphics clock in MHz */
+    uint32_t          mclk_mhz;         /* memory clock in MHz */
+    uint32_t          vram_used_mb;     /* allocated/used VRAM in MiB */
+    uint32_t          vram_total_mb;    /* total VRAM in MiB */
+    uint32_t          gart_used_mb;     /* pinned DART CMA / GART in MiB */
+    uint32_t          pcie_tx_mbs;      /* PCIe TX throughput in MB/s */
+    uint32_t          pcie_rx_mbs;      /* PCIe RX throughput in MB/s */
+    uint32_t          pstate;           /* 0..15 */
+    uint32_t          _pad;
+    char              gpu_name[64];     /* e.g. "NVIDIA GeForce RTX 5070" */
+};
+
 #endif /* NV_BRIDGE_PROTO_H */

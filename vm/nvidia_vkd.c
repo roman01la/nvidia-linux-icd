@@ -3130,13 +3130,31 @@ static void *telemetry_thread_main(void *arg) {
    typedef int (*pfn_nvmlDeviceGetPcieThroughput)(void *, unsigned int, unsigned int *);
    typedef int (*pfn_nvmlDeviceGetClocksEventReasons)(void *, unsigned long long *);
    typedef int (*pfn_nvmlDeviceGetPowerManagementLimit)(void *, unsigned int *);
+   typedef int (*pfn_nvmlDeviceGetName)(void *, char *, unsigned int);
    pfn_nvmlDeviceGetPerformanceState get_ps = ml ? (pfn_nvmlDeviceGetPerformanceState)dlsym(ml, "nvmlDeviceGetPerformanceState") : NULL;
    pfn_nvmlDeviceGetPcieThroughput get_pcie = ml ? (pfn_nvmlDeviceGetPcieThroughput)dlsym(ml, "nvmlDeviceGetPcieThroughput") : NULL;
    pfn_nvmlDeviceGetClocksEventReasons get_thr = ml ? (pfn_nvmlDeviceGetClocksEventReasons)dlsym(ml, "nvmlDeviceGetCurrentClocksEventReasons") : NULL;
    pfn_nvmlDeviceGetPowerManagementLimit get_plim = ml ? (pfn_nvmlDeviceGetPowerManagementLimit)dlsym(ml, "nvmlDeviceGetPowerManagementLimit") : NULL;
+   pfn_nvmlDeviceGetName get_name = ml ? (pfn_nvmlDeviceGetName)dlsym(ml, "nvmlDeviceGetName") : NULL;
 
    void *dev = NULL;
    bool nvml_ok = (init_fn && get_dev && init_fn() == 0 && get_dev(0, &dev) == 0);
+   struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+   if (nvml_ok) {
+      char gname[64] = "NVIDIA GPU";
+      if (get_name) get_name(dev, gname, sizeof(gname));
+      gname[sizeof(gname) - 1] = '\0';
+      struct { unsigned long long total, free, used; } init_mem = { 0, 0, 0 };
+      if (get_mem) get_mem(dev, &init_mem);
+      uint32_t s = __atomic_load_n(&hud->seq, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->seq, (s + 1U) | 1U, __ATOMIC_RELEASE);
+      memcpy(hud->gpu_name, gname, sizeof(hud->gpu_name));
+      hud->vram_total_mb = (uint32_t)(init_mem.total >> 20);
+      hud->vram_used_mb  = (uint32_t)(init_mem.used >> 20);
+      hud->gart_used_mb  = (uint32_t)__atomic_load_n(&g_stat_cma_mb, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->magic, NV_HUD_MAGIC, __ATOMIC_RELEASE);
+      __atomic_store_n(&hud->seq, ((s + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
+   }
    if (nvml_ok && get_plim) {
       unsigned int plim_mw = 0;
       if (get_plim(dev, &plim_mw) == 0)
@@ -3147,6 +3165,34 @@ static void *telemetry_thread_main(void *arg) {
 
    while (!g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE)) {
       for (int i = 0; i < 50 && !g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE); i++) {
+         if (nvml_ok && (i % 5 == 0) && __atomic_load_n(&hud->hud_active, __ATOMIC_RELAXED) > 0) {
+            unsigned int hgpc = 0, hmclk = 0, hpwr = 0, htemp = 0, hps = 0, htx = 0, hrx = 0;
+            struct { unsigned int gpu, memory; } hutil = { 0, 0 };
+            struct { unsigned long long total, free, used; } hmem = { 0, 0, 0 };
+            if (get_clk) { get_clk(dev, 0, &hgpc); get_clk(dev, 2, &hmclk); }
+            if (get_util) get_util(dev, &hutil);
+            if (get_pwr) get_pwr(dev, &hpwr);
+            if (get_temp) get_temp(dev, 0, &htemp);
+            if (get_mem) get_mem(dev, &hmem);
+            if (get_ps) get_ps(dev, &hps);
+            if (get_pcie) { get_pcie(dev, 0, &htx); get_pcie(dev, 1, &hrx); }
+            uint32_t s = __atomic_load_n(&hud->seq, __ATOMIC_RELAXED);
+            uint32_t odd = (s + 1U) | 1U;
+            __atomic_store_n(&hud->seq, odd, __ATOMIC_RELEASE);
+            hud->gpu_util_pct  = hutil.gpu;
+            hud->mem_util_pct  = hutil.memory;
+            hud->temp_c        = htemp;
+            hud->power_mw      = hpwr;
+            hud->gpc_mhz       = hgpc;
+            hud->mclk_mhz      = hmclk;
+            hud->vram_used_mb  = (uint32_t)(hmem.used >> 20);
+            hud->vram_total_mb = (uint32_t)(hmem.total >> 20);
+            hud->gart_used_mb  = (uint32_t)__atomic_load_n(&g_stat_cma_mb, __ATOMIC_RELAXED);
+            hud->pcie_tx_mbs   = htx >> 10;
+            hud->pcie_rx_mbs   = hrx >> 10;
+            hud->pstate        = hps;
+            __atomic_store_n(&hud->seq, odd + 1U, __ATOMIC_RELEASE);
+         }
          usleep(100000);
       }
       if (g_stop || __atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE)) break;
