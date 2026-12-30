@@ -6722,6 +6722,7 @@ void d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen) {
       sc->slot_fence[idx] = next_v;
       sc->prev_idx = idx;
       __atomic_fetch_add(&g_d3d_pres_cnt, 1, __ATOMIC_RELAXED);
+      nv_vkd_perf_sc_present(sc->width, sc->height);
       sh_on_present((uint64_t)(uintptr_t)sc->dev, (uint64_t)(uintptr_t)sc->queue);
       return;
    }
@@ -7271,6 +7272,7 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
          alloc_resp(sizeof(*rp), out_resp, out_rlen);
       if (!rp) return -ENOMEM;
       sc_fill_resp(sc, rp);
+      nv_vkd_perf_sc_open(sc->width, sc->height);
       fprintf(stderr, "[d3d12-vkd] SC_CREATE sc=%p queue=%p copy_q=%p %ux%u fmt=%u bufs=%u flags=0x%x sem_id=%u\n",
               (void *)sc, (void *)sc->queue, (void *)sc->copy_queue, sc->width, sc->height, (unsigned)sc->format,
               sc->buffer_count, (unsigned)sc->buf_desc.Flags, sc->copy_sem_id);
@@ -7340,6 +7342,7 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       }
       __atomic_fetch_add(&g_d3d_pres_wait_ticks, d3d_cntvct() - wt0, __ATOMIC_RELAXED);
       __atomic_fetch_add(&g_d3d_pres_cnt, 1, __ATOMIC_RELAXED);
+      nv_vkd_perf_sc_present(sc->width, sc->height);
       sh_on_present((uint64_t)(uintptr_t)sc->dev, (uint64_t)(uintptr_t)sc->queue);
       sc->prev_idx = idx;
       uint8_t *rp = alloc_resp(4, out_resp, out_rlen);
@@ -7352,6 +7355,7 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       struct d3d12_guest_sc *sc = (struct d3d12_guest_sc *)(uintptr_t)sh;
       if (sc) {
          fprintf(stderr, "[d3d12-vkd] SC_DESTROY sc=%p queue=%p\n", (void *)sc, (void *)sc->queue);
+         nv_vkd_perf_sc_close(sc->width, sc->height);
          sc_free_buffers(sc);
          if (sc->ready_fence) ID3D12Fence_Release(sc->ready_fence);
          if (sc->pack_queue) ID3D12CommandQueue_Release(sc->pack_queue);

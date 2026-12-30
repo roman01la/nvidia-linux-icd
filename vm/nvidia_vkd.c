@@ -1582,6 +1582,7 @@ static void destroy_dev_state(struct vkd_dev_state *ds) {
    if (ds->procs.vkDeviceWaitIdle) ds->procs.vkDeviceWaitIdle(ds->dev);
    for (struct vkd_swapchain *sc = ds->swapchains; sc; ) {
       struct vkd_swapchain *nx = sc->next;
+      nv_vkd_perf_sc_close(sc->width, sc->height);
       destroy_swapchain_pack_resources(ds, sc);
       if (sc->cmd_pool && ds->procs.vkDestroyCommandPool)
          ds->procs.vkDestroyCommandPool(ds->dev, sc->cmd_pool, NULL);
@@ -2882,6 +2883,7 @@ static void handle_wsi_create(struct vkd_client *c, struct nv_bridge_chan_hdr *c
    }
 
    sc->next = ds->swapchains; ds->swapchains = sc;
+   nv_vkd_perf_sc_open(sc->width, sc->height);
    resp.vk_result = VK_SUCCESS;
    resp.image_count = n;
    resp.swapchain_id = sc->id;
@@ -3018,6 +3020,7 @@ static void handle_wsi_present(struct vkd_client *c, struct nv_bridge_chan_hdr *
             resp.vk_result = VK_SUCCESS;
             resp.present_seq = seq;
             sc->img_present_seq[pr->image_index] = seq;
+            nv_vkd_perf_sc_present(sc->width, sc->height);
             break;
          }
       }
@@ -3034,6 +3037,7 @@ static void handle_wsi_destroy(struct vkd_client *c, struct nv_bridge_chan_hdr *
          for (struct vkd_swapchain **pp = &ds->swapchains; *pp; pp = &(*pp)->next) {
             if ((*pp)->id == dr->swapchain_id) {
                struct vkd_swapchain *sc = *pp; *pp = sc->next;
+               nv_vkd_perf_sc_close(sc->width, sc->height);
                if (ds->copy_queue && ds->procs.vkQueueWaitIdle) {
                   struct vkd_qworker *qw_c = vkd_qworker_acquire_queue(ds, (uint64_t)ds->copy_queue);
                   ds->procs.vkQueueWaitIdle(ds->copy_queue);
@@ -3066,7 +3070,7 @@ static void handle_wsi_destroy(struct vkd_client *c, struct nv_bridge_chan_hdr *
 }
 
 /* ============================================================================
- * Live NVML GPU + RPC Telemetry Thread (5s interval, matches [diag] format)
+ * Live NVML GPU + RPC Telemetry Thread & Swapchain P0 Performance Clock Lock
  * ============================================================================ */
 typedef int (*pfn_nvmlInit)(void);
 typedef int (*pfn_nvmlShutdown)(void);
@@ -3077,6 +3081,46 @@ typedef int (*pfn_nvmlDeviceGetPowerUsage)(void *, unsigned int *);
 typedef int (*pfn_nvmlDeviceGetTemperature)(void *, unsigned int, unsigned int *);
 typedef int (*pfn_nvmlDeviceGetMemoryInfo)(void *, void *);
 typedef int (*pfn_nvmlDeviceGetPerformanceState)(void *, unsigned int *);
+typedef int (*pfn_nvmlDeviceSetPersistenceMode)(void *, unsigned int);
+typedef int (*pfn_nvmlDeviceGetMinMaxClockOfPState)(void *, unsigned int, unsigned int, unsigned int *, unsigned int *);
+typedef int (*pfn_nvmlDeviceSetGpuLockedClocks)(void *, unsigned int, unsigned int);
+typedef int (*pfn_nvmlDeviceResetGpuLockedClocks)(void *);
+typedef int (*pfn_nvmlDeviceSetMemoryLockedClocks)(void *, unsigned int, unsigned int);
+typedef int (*pfn_nvmlDeviceResetMemoryLockedClocks)(void *);
+
+static volatile int32_t  g_perf_active_sc = 0;
+static volatile uint64_t g_perf_lease_until_ticks = 0;
+
+static inline void perf_extend_lease_sec(uint32_t sec) {
+   uint64_t deadline = nvk_vkd_cntvct() + nvk_vkd_cntfrq() * (uint64_t)sec;
+   uint64_t cur = __atomic_load_n(&g_perf_lease_until_ticks, __ATOMIC_RELAXED);
+   while (deadline > cur &&
+          !__atomic_compare_exchange_n(&g_perf_lease_until_ticks, &cur, deadline,
+                                       true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+   }
+}
+
+void nv_vkd_perf_sc_open(uint32_t width, uint32_t height) {
+   if (width < 640U || height < 360U) return;
+   __atomic_add_fetch(&g_perf_active_sc, 1, __ATOMIC_RELAXED);
+   perf_extend_lease_sec(30U);
+}
+
+void nv_vkd_perf_sc_present(uint32_t width, uint32_t height) {
+   if (width < 640U || height < 360U) return;
+   if (__atomic_load_n(&g_perf_active_sc, __ATOMIC_RELAXED) <= 0)
+      __atomic_store_n(&g_perf_active_sc, 1, __ATOMIC_RELAXED);
+   perf_extend_lease_sec(15U);
+}
+
+void nv_vkd_perf_sc_close(uint32_t width, uint32_t height) {
+   if (width < 640U || height < 360U) return;
+   int32_t rem = __atomic_sub_fetch(&g_perf_active_sc, 1, __ATOMIC_RELAXED);
+   if (rem <= 0) {
+      __atomic_store_n(&g_perf_active_sc, 0, __ATOMIC_RELAXED);
+      __atomic_store_n(&g_perf_lease_until_ticks, 0ULL, __ATOMIC_RELAXED);
+   }
+}
 
 static void read_guest_dma32_cma_free_mb(double *out_dma32_mb, double *out_cma_mb) {
    *out_dma32_mb = -1.0;
@@ -3144,6 +3188,20 @@ static void *telemetry_thread_main(void *arg) {
    pfn_nvmlDeviceGetClocksEventReasons get_thr = ml ? (pfn_nvmlDeviceGetClocksEventReasons)dlsym(ml, "nvmlDeviceGetCurrentClocksEventReasons") : NULL;
    pfn_nvmlDeviceGetPowerManagementLimit get_plim = ml ? (pfn_nvmlDeviceGetPowerManagementLimit)dlsym(ml, "nvmlDeviceGetPowerManagementLimit") : NULL;
    pfn_nvmlDeviceGetName get_name = ml ? (pfn_nvmlDeviceGetName)dlsym(ml, "nvmlDeviceGetName") : NULL;
+   pfn_nvmlDeviceSetPersistenceMode set_persist = ml ? (pfn_nvmlDeviceSetPersistenceMode)dlsym(ml, "nvmlDeviceSetPersistenceMode") : NULL;
+   pfn_nvmlDeviceGetMinMaxClockOfPState get_pstate_clk = ml ? (pfn_nvmlDeviceGetMinMaxClockOfPState)dlsym(ml, "nvmlDeviceGetMinMaxClockOfPState") : NULL;
+   pfn_nvmlDeviceSetGpuLockedClocks set_gpu_clks = ml ? (pfn_nvmlDeviceSetGpuLockedClocks)dlsym(ml, "nvmlDeviceSetGpuLockedClocks") : NULL;
+   pfn_nvmlDeviceResetGpuLockedClocks rst_gpu_clks = ml ? (pfn_nvmlDeviceResetGpuLockedClocks)dlsym(ml, "nvmlDeviceResetGpuLockedClocks") : NULL;
+   pfn_nvmlDeviceSetMemoryLockedClocks set_mem_clks = ml ? (pfn_nvmlDeviceSetMemoryLockedClocks)dlsym(ml, "nvmlDeviceSetMemoryLockedClocks") : NULL;
+   pfn_nvmlDeviceResetMemoryLockedClocks rst_mem_clks = ml ? (pfn_nvmlDeviceResetMemoryLockedClocks)dlsym(ml, "nvmlDeviceResetMemoryLockedClocks") : NULL;
+
+   const char *plock_env = getenv("NVGPU_PERF_LOCK");
+   bool perf_lock_enabled = (!plock_env || strcmp(plock_env, "0") != 0);
+   bool persist_active = false;
+   bool gpu_clks_locked = false;
+   bool mem_clks_locked = false;
+   unsigned int p0_gpc_min = 0, p0_gpc_max = 0;
+   unsigned int p0_mem_min = 0, p0_mem_max = 0;
 
    void *dev = NULL;
    bool nvml_ok = (init_fn && get_dev && init_fn() == 0 && get_dev(0, &dev) == 0);
@@ -3162,6 +3220,19 @@ static void *telemetry_thread_main(void *arg) {
       hud->gart_used_mb  = (uint32_t)__atomic_load_n(&g_stat_cma_mb, __ATOMIC_RELAXED);
       __atomic_store_n(&hud->magic, NV_HUD_MAGIC, __ATOMIC_RELEASE);
       __atomic_store_n(&hud->seq, ((s + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
+
+      if (perf_lock_enabled) {
+         if (set_persist && set_persist(dev, 1U /* NVML_FEATURE_ENABLED */) == 0)
+            persist_active = true;
+         if (get_pstate_clk) {
+            if (get_pstate_clk(dev, 0U /* GRAPHICS */, 0U /* P0 */, &p0_gpc_min, &p0_gpc_max) != 0)
+               p0_gpc_min = p0_gpc_max = 0;
+            if (get_pstate_clk(dev, 2U /* MEM */, 0U /* P0 */, &p0_mem_min, &p0_mem_max) != 0)
+               p0_mem_min = p0_mem_max = 0;
+         }
+         fprintf(stderr, "[nv-diag] NVML Persistence=%s P0_bounds=(GPC %u..%u MHz, MEM %u..%u MHz)\n",
+                 persist_active ? "ON" : "OFF", p0_gpc_min, p0_gpc_max, p0_mem_min, p0_mem_max);
+      }
    }
    if (nvml_ok && get_plim) {
       unsigned int plim_mw = 0;
@@ -3169,10 +3240,61 @@ static void *telemetry_thread_main(void *arg) {
          fprintf(stderr, "[nv-diag] NVML PowerManagementLimit = %.1f W\n", (double)plim_mw / 1000.0);
    }
    uint64_t prev_rpcs = 0, prev_ring = 0, prev_sub = 0, prev_cu = 0, prev_gs = 0, prev_ws = 0;
+   uint64_t last_tick_work = 0;
    uint64_t prev_gen[512] = {0}, prev_hi[64] = {0}, prev_rop[512] = {0};
 
    while (!g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE)) {
       for (int i = 0; i < 50 && !g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE); i++) {
+         if (nvml_ok && perf_lock_enabled) {
+            uint64_t cur_work = __atomic_load_n(&g_stat_submits, __ATOMIC_RELAXED) +
+                                __atomic_load_n(&g_stat_ring_recs, __ATOMIC_RELAXED);
+            int32_t sc_cnt = __atomic_load_n(&g_perf_active_sc, __ATOMIC_RELAXED);
+            if (sc_cnt > 0 && cur_work != last_tick_work) {
+               /* Keep lease alive during long shader-compile / level-load screens */
+               perf_extend_lease_sec(15U);
+            }
+            last_tick_work = cur_work;
+
+            uint64_t lease_t = __atomic_load_n(&g_perf_lease_until_ticks, __ATOMIC_RELAXED);
+            uint64_t now_t = nvk_vkd_cntvct();
+            bool want_lock = (sc_cnt > 0 && lease_t > now_t);
+            if (sc_cnt > 0 && lease_t <= now_t) {
+               /* Orphaned swapchain (e.g. game called ExitProcess without SC_DESTROY) went idle */
+               __atomic_store_n(&g_perf_active_sc, 0, __ATOMIC_RELAXED);
+            }
+
+            if (want_lock && !gpu_clks_locked && set_gpu_clks && p0_gpc_max > 0) {
+               /* On Blackwell VF curves, P0 min is 180 MHz; try NVML_CLOCK_LIMIT_ID_TDP (0xfffffffe)
+                * first to pin >= rated TDP base clock while keeping full boost + thermal throttling,
+                * falling back to 75% of P0 max (~2317 MHz base on RTX 5070) if symbolic ID unsupported. */
+               unsigned int target_min = (p0_gpc_min >= 1500U) ? p0_gpc_min : (p0_gpc_max * 75U / 100U);
+               int grc = set_gpu_clks(dev, 0xfffffffeU /* NVML_CLOCK_LIMIT_ID_TDP */, p0_gpc_max);
+               bool used_tdp_id = (grc == 0);
+               if (grc != 0)
+                  grc = set_gpu_clks(dev, target_min, p0_gpc_max);
+               gpu_clks_locked = (grc == 0);
+               if (set_mem_clks && p0_mem_max > 0)
+                  mem_clks_locked = (set_mem_clks(dev, p0_mem_min, p0_mem_max) == 0);
+               if (gpu_clks_locked || mem_clks_locked) {
+                  if (used_tdp_id) {
+                     fprintf(stderr, "[nv-diag] NVML P0 Performance Lock ENGAGED (gpc=TDP_BASE..%u MHz [OK], mem=%u..%u MHz [%s])\n",
+                             p0_gpc_max, p0_mem_min, p0_mem_max, mem_clks_locked ? "OK" : "skip");
+                  } else {
+                     fprintf(stderr, "[nv-diag] NVML P0 Performance Lock ENGAGED (gpc=%u..%u MHz [%s], mem=%u..%u MHz [%s])\n",
+                             target_min, p0_gpc_max, gpu_clks_locked ? "OK" : "skip",
+                             p0_mem_min, p0_mem_max, mem_clks_locked ? "OK" : "skip");
+                  }
+               } else {
+                  perf_lock_enabled = false;
+               }
+            } else if (!want_lock && (gpu_clks_locked || mem_clks_locked)) {
+               if (gpu_clks_locked && rst_gpu_clks) rst_gpu_clks(dev);
+               if (mem_clks_locked && rst_mem_clks) rst_mem_clks(dev);
+               gpu_clks_locked = false;
+               mem_clks_locked = false;
+               fprintf(stderr, "[nv-diag] NVML P0 Performance Lock RELEASED (idle P-states restored)\n");
+            }
+         }
          if (nvml_ok && (i % 5 == 0) && __atomic_load_n(&hud->hud_active, __ATOMIC_RELAXED) > 0) {
             unsigned int hgpc = 0, hmclk = 0, hpwr = 0, htemp = 0, hps = 0, htx = 0, hrx = 0;
             struct { unsigned int gpu, memory; } hutil = { 0, 0 };
@@ -3341,7 +3463,12 @@ static void *telemetry_thread_main(void *arg) {
          pthread_mutex_unlock(&g_sess_mtx);
       }
    }
-   if (nvml_ok && shut_fn) shut_fn();
+   if (nvml_ok) {
+      if (gpu_clks_locked && rst_gpu_clks) rst_gpu_clks(dev);
+      if (mem_clks_locked && rst_mem_clks) rst_mem_clks(dev);
+      if (persist_active && set_persist) set_persist(dev, 0U /* NVML_FEATURE_DISABLED */);
+      if (shut_fn) shut_fn();
+   }
    if (ml) dlclose(ml);
    return NULL;
 }
