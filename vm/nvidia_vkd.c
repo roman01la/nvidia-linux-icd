@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -39,6 +40,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 typedef VkResult (*PFN_vk_icdNegotiateLoaderICDInterfaceVersion)(uint32_t *pVer);
@@ -109,6 +111,45 @@ void nvbridge_wait_ring(uint32_t slot, uint32_t *irq_seq) {
 static void on_sig(int sig) {
    (void)sig;
    g_stop = 1;
+}
+
+static void on_crash_sig(int sig, siginfo_t *si, void *uctx) {
+   ucontext_t *uc = (ucontext_t *)uctx;
+   uint64_t pc = uc ? (uint64_t)uc->uc_mcontext.pc : 0;
+   uint64_t lr = uc ? (uint64_t)uc->uc_mcontext.regs[30] : 0;
+   uint64_t sp = uc ? (uint64_t)uc->uc_mcontext.sp : 0;
+   Dl_info dpc, dlr;
+   memset(&dpc, 0, sizeof(dpc));
+   memset(&dlr, 0, sizeof(dlr));
+   dladdr((void *)(uintptr_t)pc, &dpc);
+   dladdr((void *)(uintptr_t)lr, &dlr);
+   fprintf(stderr,
+           "\n[nvidia-vkd] FATAL CRASH sig=%d code=%d addr=%p tid=%lu last_op=0x%x(ring=%u len=%u)\n"
+           "[nvidia-vkd]   pc=0x%llx (%s +0x%llx sym=%s) lr=0x%llx (%s +0x%llx sym=%s) sp=0x%llx\n",
+           sig, si ? si->si_code : 0, si ? si->si_addr : NULL,
+           (unsigned long)pthread_self(),
+           g_tls_last_d3d_op, g_tls_last_d3d_ring, g_tls_last_d3d_len,
+           (unsigned long long)pc, dpc.dli_fname ? dpc.dli_fname : "?",
+           (unsigned long long)(dpc.dli_fbase ? (pc - (uintptr_t)dpc.dli_fbase) : 0),
+           dpc.dli_sname ? dpc.dli_sname : "?",
+           (unsigned long long)lr, dlr.dli_fname ? dlr.dli_fname : "?",
+           (unsigned long long)(dlr.dli_fbase ? (lr - (uintptr_t)dlr.dli_fbase) : 0),
+           dlr.dli_sname ? dlr.dli_sname : "?",
+           (unsigned long long)sp);
+   void *bt[24];
+   int n = backtrace(bt, 24);
+   for (int i = 0; i < n; i++) {
+      Dl_info di;
+      memset(&di, 0, sizeof(di));
+      dladdr(bt[i], &di);
+      fprintf(stderr, "[nvidia-vkd]   #%02d %p (%s +0x%llx %s)\n",
+              i, bt[i], di.dli_fname ? di.dli_fname : "?",
+              (unsigned long long)(di.dli_fbase ? ((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase) : 0),
+              di.dli_sname ? di.dli_sname : "?");
+   }
+   fflush(stderr);
+   signal(sig, SIG_DFL);
+   raise(sig);
 }
 
 /* ============================================================================
@@ -3659,6 +3700,17 @@ int main(void) {
    setvbuf(stderr, NULL, _IONBF, 0);
    signal(SIGINT, on_sig);
    signal(SIGTERM, on_sig);
+   {
+      struct sigaction sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sa_sigaction = on_crash_sig;
+      sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+      sigaction(SIGSEGV, &sa, NULL);
+      sigaction(SIGBUS, &sa, NULL);
+      sigaction(SIGILL, &sa, NULL);
+      sigaction(SIGABRT, &sa, NULL);
+      sigaction(SIGFPE, &sa, NULL);
+   }
 
    g_nb_fd = open("/dev/nvbridge", O_RDWR);
    if (g_nb_fd < 0) {

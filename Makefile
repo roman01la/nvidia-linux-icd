@@ -23,14 +23,27 @@ $(BUILD)/nv-vm: vm/nv_vm.c vm/nv_vm_daemon.c vm/nv_vm_daemon.h vm/nv_bridge_prot
 	  -framework Hypervisor -framework IOKit -framework CoreFoundation -lpthread -o $@
 	codesign -f -s - --entitlements vm/nv_vm.entitlements $@
 
-$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
-	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end \
+$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h $(D3D12_PROXY_ROOT)/d3d12_vm_ser.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end \
 	  -DVK_ENABLE_BETA_EXTENSIONS \
 	  -Ivm -Ilinux-guest/nvbridge -I$(D3D12_PROXY_ROOT) -I$(THUNK_ROOT) -I$(THUNK_ROOT)/build/gen -I$(MESA_ROOT)/include -I$(MESA_ROOT)/src/vulkan/wsi \
 	  vm/nvidia_vkd.c -o $(BUILD)/nvidia_vkd.o
-	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers \
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers \
 	  -Ivm -I$(D3D12_PROXY_ROOT) -I$(VKD3D_ARM64)/include -I$(VKD3D_SRC)/include -I$(VKD3D_ARM64)/libs/vkd3d-common/libvkd3d_common.a.p -I$(VKD3D_SRC)/khronos/Vulkan-Headers/include -I$(MESA_ROOT)/src/vulkan/wsi \
 	  vm/d3d12_vkd.c -o $(BUILD)/d3d12_vkd.o
+	$(ZIG) c++ -target aarch64-linux-gnu.2.36 -g -O2 \
+	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o \
+	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/main.c.o \
+	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/debug.c.o \
+	  -Wl,--start-group \
+	  $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a \
+	  $(VKD3D_ARM64)/libs/vkd3d-shader/libvkd3d-shader.a \
+	  $(VKD3D_ARM64)/libs/vkd3d-common/libvkd3d_common.a \
+	  $(VKD3D_ARM64)/subprojects/dxil-spirv/libdxil-spirv.a \
+	  $(VKD3D_ARM64)/subprojects/dxil-spirv/libdxbc_spv_module.a \
+	  $(VKD3D_ARM64)/subprojects/dxil-spirv/subprojects/dxbc-spirv/libdxbc_spv.a \
+	  -Wl,--end-group \
+	  -ldl -lm -lpthread -o $(BUILD)/nvidia-vkd.sym
 	$(ZIG) c++ -target aarch64-linux-gnu.2.36 -O2 -s \
 	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o \
 	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/main.c.o \

@@ -1566,7 +1566,7 @@ static uint32_t                  g_vk_qfam_cnt = 0;
 #define DH_MAX_HEAPS  256U
 #define DH_MAX_QUEUES 16U
 #define DH_Q_CBS      64U
-#define DH_GRAN_SHIFT 12U /* 4 KiB pages: sweeps vkd3d internal NULL/meta descriptor memcpy writes */
+#define DH_GRAN_SHIFT 5U  /* 32-byte exact descriptor granularity (zero false sharing!) */
 
 struct dh_vram_heap {
    bool            active;
@@ -1664,15 +1664,16 @@ static inline void dh_mark_dirty_heap(struct dh_vram_heap *h, uint64_t ptr, uint
       uint32_t b0 = (w == w0) ? (s0 & 63U) : 0U;
       uint32_t b1 = (w == w1) ? (s1 & 63U) : 63U;
       uint64_t bm = ((~0ULL) >> (63U - (b1 - b0))) << b0;
-      if ((__atomic_load_n(&h->dirty_bits[w], __ATOMIC_RELAXED) & bm) != bm)
-         __atomic_fetch_or(&h->dirty_bits[w], bm, __ATOMIC_RELEASE);
+      /* Unconditional bottom-up SEQ_CST writes (paired with top-down SEQ_CST
+       * exchanges in dh_record_dirty_copies_locked): never check-then-skip on
+       * a relaxed load, or a concurrent submission thread can clear a higher
+       * level and permanently drop a descriptor page update on ARM64! */
+      __atomic_fetch_or(&h->dirty_bits[w], bm, __ATOMIC_SEQ_CST);
       uint32_t sw = w >> 6;
       uint64_t sm = 1ULL << (w & 63U);
-      if (!(__atomic_load_n(&h->dirty_sum[sw], __ATOMIC_RELAXED) & sm))
-         __atomic_fetch_or(&h->dirty_sum[sw], sm, __ATOMIC_RELEASE);
+      __atomic_fetch_or(&h->dirty_sum[sw], sm, __ATOMIC_SEQ_CST);
    }
-   if (!__atomic_load_n(&h->dirty_any, __ATOMIC_RELAXED))
-      __atomic_store_n(&h->dirty_any, 1U, __ATOMIC_RELEASE);
+   __atomic_store_n(&h->dirty_any, 1U, __ATOMIC_SEQ_CST);
 }
 
 static inline void dh_mark_dirty(uint64_t ptr, uint64_t len) {
@@ -2581,7 +2582,7 @@ static void dh_record_dirty_copies_locked(
       struct dh_vram_heap *h = &g_dh_tab[i];
       if (!h->active || h->dev != dev) continue;
       bool want_zero = h->need_zero_init;
-      uint32_t had_dirty = __atomic_exchange_n(&h->dirty_any, 0U, __ATOMIC_ACQ_REL);
+      uint32_t had_dirty = __atomic_exchange_n(&h->dirty_any, 0U, __ATOMIC_SEQ_CST);
       if (!want_zero && !had_dirty) continue;
 
       uint32_t n_regs = 0;
@@ -2591,7 +2592,7 @@ static void dh_record_dirty_copies_locked(
       uint32_t s_run_end = 0;
 
       for (uint32_t sw = 0; sw < h->n_sum; sw++) {
-         uint64_t sbits = __atomic_exchange_n(&h->dirty_sum[sw], 0ULL, __ATOMIC_ACQ_REL);
+         uint64_t sbits = __atomic_exchange_n(&h->dirty_sum[sw], 0ULL, __ATOMIC_SEQ_CST);
          if (!sbits) {
             if (s_run_start != UINT32_MAX) {
                uint64_t off = (uint64_t)s_run_start << DH_GRAN_SHIFT;
@@ -2617,7 +2618,7 @@ static void dh_record_dirty_copies_locked(
             sbits &= sbits - 1ULL;
             uint32_t w = (sw << 6) + sb;
             if (w >= h->n_words) break;
-            uint64_t bits = __atomic_exchange_n(&h->dirty_bits[w], 0ULL, __ATOMIC_ACQ_REL);
+            uint64_t bits = __atomic_exchange_n(&h->dirty_bits[w], 0ULL, __ATOMIC_SEQ_CST);
             if (!bits) continue;
 
             uint32_t wbase = w << 6;
@@ -2848,7 +2849,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
    for (uint32_t i = 0; i < g_dh_hwm; i++) {
       struct dh_vram_heap *h = &g_dh_tab[i];
       if (!h->active || h->dev != qs->dev) continue;
-      if (h->need_zero_init || __atomic_load_n(&h->dirty_any, __ATOMIC_ACQUIRE)) {
+      if (h->need_zero_init || __atomic_load_n(&h->dirty_any, __ATOMIC_SEQ_CST)) {
          any_dirty = true;
          break;
       }
@@ -2998,15 +2999,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
          .pInheritanceInfo = NULL,
       };
       g_vk_begin_cb(prep_cb, &bi);
+      /* Pre-copy WAR barrier: prevent inline CE from overwriting live VRAM descriptors
+       * still being read by prior graphics/compute/CUBIN passes on this queue! */
+      {
+         VkMemoryBarrier2 pre_mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT | VK_ACCESS_2_SHADER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         };
+         VkDependencyInfo pre_di = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &pre_mb,
+         };
+         g_vk_cmd_bar2(prep_cb, &pre_di);
+      }
       dh_record_dirty_copies_locked(qs->dev, prep_cb, false, &tot_slots, &tot_bytes, &tot_ops);
 
       if (tot_ops > 0) {
          VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
             .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT | VK_ACCESS_2_SHADER_READ_BIT,
          };
          VkDependencyInfo di = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -4459,7 +4477,14 @@ static void prof_on_exec(uint64_t q_h, uint32_t count, const uint64_t *cl_hs) {
 /* ============================================================================
  * Streaming Ring Dispatch (slots 0..6 CMD_RING, slot 8 CTRL_RING)
  * ============================================================================ */
+__thread uint32_t g_tls_last_d3d_op = 0;
+__thread uint32_t g_tls_last_d3d_len = 0;
+__thread uint32_t g_tls_last_d3d_ring = 0;
+
 void d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen) {
+   g_tls_last_d3d_op = op;
+   g_tls_last_d3d_len = plen;
+   g_tls_last_d3d_ring = 1;
    uint32_t ridx = op - D3D12_OP_BASE;
    if (ridx < 512U) g_d3d_ring_cnt[ridx]++;
    switch (op) {
@@ -7001,9 +7026,15 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       if (rp) memcpy(rp, &ok, 4);
       return 0;
    }
-   /* Fallback: allow any ring op to also be sent via RPC if oversized */
+   /* Fallback: allow any ring op to also be sent via RPC if oversized or ring full */
    default:
-      if (op >= D3D12_OP_CL_RESET || (op >= D3D12_OP_CREATE_RTV && op <= D3D12_OP_CREATE_SAMPLER2)) {
+      if (op >= D3D12_OP_CL_RESET ||
+          (op >= D3D12_OP_CREATE_RTV && op <= D3D12_OP_CREATE_SAMPLER2) ||
+          op == D3D12_OP_CREATE_PLACED_RES_ASYNC ||
+          op == D3D12_OP_ALLOC_RESET ||
+          op == D3D12_OP_QUEUE_EXEC ||
+          op == D3D12_OP_QUEUE_SIGNAL ||
+          op == D3D12_OP_QUEUE_WAIT) {
          d3d12_vkd_dispatch_ring(op, body, blen);
          return 0;
       }
@@ -7018,6 +7049,9 @@ int d3d12_vkd_dispatch_rpc(uint64_t session_id, uint32_t op,
                            uint8_t **out_resp, uint32_t *out_rlen,
                            int64_t *out_hr)
 {
+   g_tls_last_d3d_op = op;
+   g_tls_last_d3d_len = blen;
+   g_tls_last_d3d_ring = 0;
    uint64_t t0 = d3d_cntvct();
    int rc = d3d12_vkd_dispatch_rpc_inner(session_id, op, body, blen, out_resp, out_rlen, out_hr);
    uint32_t idx = op - D3D12_OP_BASE;
