@@ -23,7 +23,7 @@ $(BUILD)/nv-vm: vm/nv_vm.c vm/nv_vm_daemon.c vm/nv_vm_daemon.h vm/nv_bridge_prot
 	  -framework Hypervisor -framework IOKit -framework CoreFoundation -lpthread -o $@
 	codesign -f -s - --entitlements vm/nv_vm.entitlements $@
 
-$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h $(D3D12_PROXY_ROOT)/d3d12_vm_ser.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
+$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_ycocg_tile4x4_spv.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h $(D3D12_PROXY_ROOT)/d3d12_vm_ser.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
 	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end \
 	  -DVK_ENABLE_BETA_EXTENSIONS \
 	  -Ivm -Ilinux-guest/nvbridge -I$(D3D12_PROXY_ROOT) -I$(THUNK_ROOT) -I$(THUNK_ROOT)/build/gen -I$(MESA_ROOT)/include -I$(MESA_ROOT)/src/vulkan/wsi \

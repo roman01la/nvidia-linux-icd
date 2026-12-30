@@ -15,6 +15,7 @@
 #include "vk_thunk_ring.h"
 
 #include <Hypervisor/Hypervisor.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -362,35 +363,124 @@ static int bridge_rpc(uint32_t op, uint64_t sid,
 }
 
 /* ============================================================================
- * Host <-> Guest Persistent NVIDIA GLCache Sync (~/.cache/nvidia-linux-icd/glcache.pack)
+ * Host <-> Guest Persistent Per-Game NVIDIA GLCache Sync
+ * (~/.cache/nvidia-linux-icd/glcache_<slug>.pack)
  * ============================================================================ */
-static void get_glcache_host_path(char *out, size_t out_sz) {
-    const char *env = getenv("NV_GLCACHE_FILE");
-    if (env && env[0]) {
-        snprintf(out, out_sz, "%s", env);
-        return;
-    }
+static pthread_mutex_t g_glcache_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char            g_active_glcache_path[512] = {0};
+static bool            g_glcache_loaded = false;
+static bool            g_glcache_restore_ok = true;
+
+static void glcache_ensure_dir(char *dir_out, size_t dir_sz) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = "/tmp";
-    char dir[512];
-    snprintf(dir, sizeof(dir), "%s/.cache", home);
-    mkdir(dir, 0755);
-    snprintf(dir, sizeof(dir), "%s/.cache/nvidia-linux-icd", home);
-    mkdir(dir, 0755);
-    snprintf(out, out_sz, "%s/glcache.pack", dir);
+    char cdir[512];
+    snprintf(cdir, sizeof(cdir), "%s/.cache", home);
+    mkdir(cdir, 0755);
+    snprintf(dir_out, dir_sz, "%s/.cache/nvidia-linux-icd", home);
+    mkdir(dir_out, 0755);
 }
 
-static bool g_glcache_restore_ok = true;
+static bool glcache_slugify(const char *src, char *out, size_t out_sz) {
+    size_t j = 0;
+    bool prev_us = true;
+    for (size_t i = 0; src && src[i] && j + 1 < out_sz && j < 80; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (isalnum(c)) {
+            out[j++] = (char)tolower(c);
+            prev_us = false;
+        } else if (!prev_us && j + 1 < out_sz && j < 80) {
+            out[j++] = '_';
+            prev_us = true;
+        }
+    }
+    while (j > 0 && out[j - 1] == '_') j--;
+    out[j] = '\0';
+    return j > 0;
+}
 
-static void sync_glcache_to_guest(void) {
-    char path[512];
-    get_glcache_host_path(path, sizeof(path));
+static bool glcache_is_helper_exe(const char *base_lower) {
+    static const char *const k_ignore[] = {
+        "steam.exe", "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe",
+        "services.exe", "explorer.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
+        "winedevice.exe", "conhost.exe", "rundll32.exe", "reg.exe", "cmd.exe",
+        "crashreporter.exe", "redengineerrorreporter.exe", "crs-handler.exe",
+        "redprelauncher.exe", "ueprereqsetup_x64.exe", "vc_redist.x64.exe",
+        "wineboot.exe", "winemenubuilder.exe", "start.exe",
+    };
+    for (size_t i = 0; i < sizeof(k_ignore) / sizeof(k_ignore[0]); i++) {
+        if (strcmp(base_lower, k_ignore[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool glcache_derive_from_exe(const char *exe_path, char *out, size_t out_sz) {
+    if (!exe_path || !exe_path[0]) return false;
+    char norm[1024];
+    size_t n = 0;
+    for (; exe_path[n] && n + 1 < sizeof(norm); n++)
+        norm[n] = (exe_path[n] == '\\') ? '/' : exe_path[n];
+    norm[n] = '\0';
+
+    const char *base = strrchr(norm, '/');
+    base = base ? base + 1 : norm;
+    char base_low[256];
+    size_t bl = 0;
+    for (; base[bl] && bl + 1 < sizeof(base_low); bl++)
+        base_low[bl] = (char)tolower((unsigned char)base[bl]);
+    base_low[bl] = '\0';
+    if (!base_low[0] || glcache_is_helper_exe(base_low)) return false;
+
+    /* Prefer steamapps/common/<InstallDir>/ so direct .exe and --steam-app match */
+    char norm_low[1024];
+    for (size_t i = 0; i <= n; i++)
+        norm_low[i] = (char)tolower((unsigned char)norm[i]);
+    char name_src[256] = {0};
+    const char *sc = strstr(norm_low, "steamapps/common/");
+    if (sc) {
+        size_t off = (size_t)(sc - norm_low) + strlen("steamapps/common/");
+        const char *seg = norm + off;
+        const char *sl = strchr(seg, '/');
+        if (sl && sl > seg) {
+            size_t len = (size_t)(sl - seg);
+            if (len >= sizeof(name_src)) len = sizeof(name_src) - 1;
+            memcpy(name_src, seg, len);
+            name_src[len] = '\0';
+        }
+    }
+    if (!name_src[0]) {
+        snprintf(name_src, sizeof(name_src), "%s", base);
+        size_t nl = strlen(name_src);
+        if (nl > 4 && strcasecmp(name_src + nl - 4, ".exe") == 0)
+            name_src[nl - 4] = '\0';
+    }
+    char slug[96];
+    if (!glcache_slugify(name_src, slug, sizeof(slug))) return false;
+    char dir[512];
+    glcache_ensure_dir(dir, sizeof(dir));
+    snprintf(out, out_sz, "%s/glcache_%s.pack", dir, slug);
+    return true;
+}
+
+static bool glcache_auto_enabled(void) {
+    const char *env = getenv("NV_GLCACHE_FILE");
+    const char *auto_env = getenv("NV_GLCACHE_AUTO");
+    if (auto_env && strcmp(auto_env, "1") == 0) return true;
+    return !(env && env[0]);
+}
+
+static void sync_glcache_to_guest(const char *path) {
+    if (!path || !path[0]) return;
     FILE *fp = fopen(path, "rb");
-    if (!fp) return;
+    if (!fp) {
+        g_glcache_restore_ok = true;
+        fprintf(stderr, "[nv-vm-daemon] No existing shader cache yet (%s) — starting cold\n", path);
+        return;
+    }
     fseeko(fp, 0, SEEK_END);
     off_t fsz = ftello(fp);
     fseeko(fp, 0, SEEK_SET);
-    if (fsz <= 8) { fclose(fp); return; }
+    if (fsz <= 8) { fclose(fp); g_glcache_restore_ok = true; return; }
 
     const uint32_t chunk_max = (NV_BRIDGE_BIG_SIZE > (1U << 20)) ? (NV_BRIDGE_BIG_SIZE - (1U << 20)) : (16U << 20);
     uint8_t *buf = (uint8_t *)malloc(sizeof(struct nv_bridge_cache_hdr) + chunk_max);
@@ -425,14 +515,14 @@ static void sync_glcache_to_guest(void) {
             path, (double)fsz / (1024.0 * 1024.0), ms, ok ? "OK" : "FAILED");
 }
 
-static void sync_glcache_from_guest(void) {
+static void sync_glcache_from_guest(const char *path) {
+    if (!path || !path[0]) return;
     if (!g_glcache_restore_ok) {
         fprintf(stderr, "[nv-vm-daemon] Skipping GLCache save (restore was incomplete)\n");
         return;
     }
     if (!g_ctrl || __atomic_load_n(&g_ctrl->guest_ready, __ATOMIC_ACQUIRE) == 0) return;
-    char path[512], tmp_path[544];
-    get_glcache_host_path(path, sizeof(path));
+    char tmp_path[544];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
 
     const uint32_t chunk_max = (NV_BRIDGE_BIG_SIZE > (1U << 20)) ? (NV_BRIDGE_BIG_SIZE - (1U << 20)) : (16U << 20);
@@ -482,6 +572,29 @@ static void sync_glcache_from_guest(void) {
     } else if (ok) {
         fprintf(stderr, "[nv-vm-daemon] Persistent NVIDIA GLCache unchanged — skipped re-pack (%s)\n", path);
     }
+}
+
+static void handle_set_app_cache(const uint8_t *buf, uint32_t len) {
+    if (!glcache_auto_enabled() || !buf || len == 0) return;
+    char exe[1024];
+    size_t cpy = (len < sizeof(exe) - 1) ? len : (sizeof(exe) - 1);
+    memcpy(exe, buf, cpy);
+    exe[cpy] = '\0';
+    char derived[512];
+    if (!glcache_derive_from_exe(exe, derived, sizeof(derived))) return;
+
+    pthread_mutex_lock(&g_glcache_mtx);
+    if (strcmp(derived, g_active_glcache_path) != 0) {
+        if (g_glcache_loaded && g_active_glcache_path[0]) {
+            sync_glcache_from_guest(g_active_glcache_path);
+            bridge_rpc(NV_BRIDGE_OP_CACHE_CLEAR, 0, NULL, 0, NULL, NULL, NULL);
+        }
+        snprintf(g_active_glcache_path, sizeof(g_active_glcache_path), "%s", derived);
+        g_glcache_restore_ok = true;
+        g_glcache_loaded = true;
+        sync_glcache_to_guest(g_active_glcache_path);
+    }
+    pthread_mutex_unlock(&g_glcache_mtx);
 }
 
 static bool cli_register(int fd) {
@@ -587,6 +700,12 @@ static void *client_thread_main(void *arg) {
             }
             break;
         }
+        case NVK_VKD_OP_SET_APP_CACHE: {
+            handle_set_app_cache(buf, hdr.payload_len);
+            struct nvk_vkd_hdr rh = { NVK_VKD_MAGIC, hdr.op, 0, 0 };
+            nvk_vkd_send_msg(fd, &rh, NULL, -1);
+            break;
+        }
         case NVK_VKD_OP_BIND_CMD_POOL_RING:
         case NVK_VKD_OP_UNBIND_CMD_POOL_RING:
         case NVK_VKD_OP_DRAIN_RING_SYNC: {
@@ -654,8 +773,18 @@ static void *accept_thread_main(void *arg) {
     }
     if (g_daemon_stop) return NULL;
 
-    /* Restore host-persisted NVIDIA GLCache into guest /tmp/nv_glcache before accepting Wine */
-    sync_glcache_to_guest();
+    /* Restore host-persisted NVIDIA GLCache if explicitly configured (per-game auto
+     * mode loads on NVK_VKD_OP_SET_APP_CACHE when a game starts inside Steam). */
+    {
+        const char *env = getenv("NV_GLCACHE_FILE");
+        if (env && env[0]) {
+            pthread_mutex_lock(&g_glcache_mtx);
+            snprintf(g_active_glcache_path, sizeof(g_active_glcache_path), "%s", env);
+            g_glcache_loaded = true;
+            sync_glcache_to_guest(g_active_glcache_path);
+            pthread_mutex_unlock(&g_glcache_mtx);
+        }
+    }
 
     unlink(g_sock_path);
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -724,6 +853,41 @@ int nv_daemon_init(const char *sock_path, int ram_fd, uint64_t ram_base, uint64_
     g_ctrl->version = NV_BRIDGE_VERSION;
     g_ctrl->ram_base = ram_base;
     g_ctrl->ram_size = ram_size;
+    {
+        const char *pe = getenv("NV_D3D12_PROF");
+        if (pe && atoi(pe) != 0)
+            g_ctrl->prof_flags = 1U;
+    }
+    /* Forward optional host NV_D3D12_* / VKD3D_* env vars to guest nvidia-vkd */
+    {
+        static const char *const k_fwd_env[] = {
+            "NV_D3D12_WSI_PACK",
+            "NV_D3D12_WSI_PACK_422",
+            "NV_D3D12_SH_INLINE_KB",
+            "NV_D3D12_SH_THREADS",
+            "NV_D3D12_PROF",
+            "VKD3D_CONFIG",
+            "VKD3D_DEBUG",
+            "VKD3D_SHADER_DEBUG",
+        };
+        uint8_t *eb = g_ctrl_shm + NV_BRIDGE_ENV_OFF;
+        uint32_t pos = 0;
+        const uint32_t cap = NV_BRIDGE_ENV_SIZE - 8U;
+        for (size_t i = 0; i < sizeof(k_fwd_env) / sizeof(k_fwd_env[0]); i++) {
+            const char *v = getenv(k_fwd_env[i]);
+            if (!v || !v[0]) continue;
+            int n = snprintf((char *)(eb + 8U + pos), cap - pos, "%s=%s", k_fwd_env[i], v);
+            if (n > 0 && (uint32_t)n + 1U < cap - pos) {
+                pos += (uint32_t)n + 1U;
+            }
+        }
+        if (pos > 0) {
+            if (pos < cap) eb[8U + pos] = 0;
+            memcpy(eb + 4U, &pos, 4);
+            uint32_t magic = NV_BRIDGE_ENV_MAGIC;
+            __atomic_store_n((uint32_t *)eb, magic, __ATOMIC_RELEASE);
+        }
+    }
 
     /* 2. Exact 65 MiB POSIX shm for SPSC ring slab (0x4_03F0_0000) */
     char rname[48];
@@ -782,7 +946,10 @@ void nv_daemon_request_stop(void) {
     reclaim_leaked_channels(0, true);
 
     /* Pull updated NVIDIA GLCache from guest ramfs to macOS host disk! */
-    sync_glcache_from_guest();
+    pthread_mutex_lock(&g_glcache_mtx);
+    if (g_glcache_loaded && g_active_glcache_path[0])
+        sync_glcache_from_guest(g_active_glcache_path);
+    pthread_mutex_unlock(&g_glcache_mtx);
 
     /* Tell guest nvidia-vkd to exit cleanly so /init runs rmmod nvidia + poweroff! */
     if (g_ctrl) {

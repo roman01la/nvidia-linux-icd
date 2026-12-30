@@ -52,6 +52,7 @@
 #define NV_BRIDGE_OP_CLIENT_CLOSE 0xFFFF0002U
 #define NV_BRIDGE_OP_CACHE_PUT    0xFFFF0010U
 #define NV_BRIDGE_OP_CACHE_GET    0xFFFF0011U
+#define NV_BRIDGE_OP_CACHE_CLEAR  0xFFFF0012U
 
 #define NV_GLCACHE_PACK_MAGIC     0x4E564743U /* "NVGC" */
 
@@ -119,5 +120,10 @@ struct nv_hud_gpu_stats {
     uint32_t          _pad;
     char              gpu_name[64];     /* e.g. "NVIDIA GeForce RTX 5070" */
 };
+
+/* Host-to-guest optional env var forwarding block inside the 64 KiB control page */
+#define NV_BRIDGE_ENV_OFF      0x00002000U
+#define NV_BRIDGE_ENV_SIZE     4096U
+#define NV_BRIDGE_ENV_MAGIC    0x4E564556U /* "NVEV" */
 
 #endif /* NV_BRIDGE_PROTO_H */

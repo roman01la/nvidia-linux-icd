@@ -16,6 +16,8 @@ uint32_t nv_vkd_fence_slot_alloc(void *d3d12_fence, uint64_t init_val);
 void     nv_vkd_fence_slot_free(void *d3d12_fence);
 void     nv_vkd_fence_slot_update(void *d3d12_fence, uint64_t val);
 PFN_vkGetInstanceProcAddr nv_vkd_get_real_gipa(void);
+const uint32_t *nv_vkd_wsi_pack422_spv(size_t *out_bytes);
+const uint32_t *nv_vkd_wsi_pack4x4_spv(size_t *out_bytes);
 
 /* Entrypoints implemented by d3d12_vkd.c */
 uint64_t d3d12_vkd_fence_get_completed(void *d3d12_fence);

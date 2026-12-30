@@ -16,6 +16,7 @@
 #include "vk_thunk_proto.h"
 #include "vk_thunk_ring_linux.h"
 #include "wsi_pack_ycocg422_spv.h"
+#include "wsi_pack_ycocg_tile4x4_spv.h"
 #include "gen_vk_thunk_ops.h"
 #include "gen_vk_thunk_structs.h"
 #include "gen_vk_thunk_procs.h"
@@ -75,6 +76,10 @@ bool nv_vkd_prof_enabled(void) {
 const uint32_t *nv_vkd_wsi_pack422_spv(size_t *out_bytes) {
    if (out_bytes) *out_bytes = sizeof(wsi_pack_ycocg422_spv);
    return wsi_pack_ycocg422_spv;
+}
+const uint32_t *nv_vkd_wsi_pack4x4_spv(size_t *out_bytes) {
+   if (out_bytes) *out_bytes = sizeof(wsi_pack_ycocg_tile4x4_spv);
+   return wsi_pack_ycocg_tile4x4_spv;
 }
 static uint64_t g_op_gen_cnt[512];
 static uint64_t g_op_hi_cnt[64];
@@ -3549,6 +3554,37 @@ static void glc_snapshot_restored_fp(void) {
    glc_get_reset();
 }
 
+static void glcache_clear_dir(const char *dpath) {
+   DIR *d = opendir(dpath);
+   if (!d) return;
+   struct dirent *de;
+   while ((de = readdir(d)) != NULL) {
+      if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+      char full[512];
+      snprintf(full, sizeof(full), "%s/%s", dpath, de->d_name);
+      struct stat st;
+      if (lstat(full, &st) != 0) continue;
+      if (S_ISDIR(st.st_mode)) {
+         glcache_clear_dir(full);
+         rmdir(full);
+      } else {
+         unlink(full);
+      }
+   }
+   closedir(d);
+}
+
+static void handle_cache_clear(struct nv_bridge_chan_hdr *ch, uint8_t *pay_buf) {
+   glc_put_reset();
+   glc_get_reset();
+   glcache_clear_dir("/tmp/nv_glcache");
+   g_glc_has_restored_fp = false;
+   g_glc_restored_cnt = 0;
+   g_glc_restored_bytes = 0;
+   g_glc_restored_hash = 0;
+   chan_finish(ch, pay_buf, 0, NULL, 0, NV_BRIDGE_FD_NONE);
+}
+
 static void handle_cache_get(struct nv_bridge_chan_hdr *ch, uint8_t *pay_buf,
                              const uint8_t *req, uint32_t rlen) {
    if (rlen < sizeof(struct nv_bridge_cache_hdr)) {
@@ -3706,6 +3742,9 @@ static void *chan_worker_main(void *arg) {
       } else if (op == NV_BRIDGE_OP_CACHE_GET) {
          handle_cache_get(ch, pay_buf, req_buf, req_len);
          continue;
+      } else if (op == NV_BRIDGE_OP_CACHE_CLEAR) {
+         handle_cache_clear(ch, pay_buf);
+         continue;
       }
 
       struct vkd_client *c = get_or_create_session(sid);
@@ -3777,6 +3816,35 @@ int main(void) {
    if (g_ctrl->magic != NV_BRIDGE_MAGIC) {
       fprintf(stderr, "[nvidia-vkd] ERROR: bad bridge magic=0x%08x\n", g_ctrl->magic);
       return 1;
+   }
+
+   /* Apply optional host-forwarded NV_D3D12_* / VKD3D_* env vars before ICD init */
+   {
+      const uint8_t *env_blk = g_bridge + NV_BRIDGE_ENV_OFF;
+      uint32_t env_magic = 0, env_len = 0;
+      memcpy(&env_magic, env_blk, 4);
+      memcpy(&env_len, env_blk + 4, 4);
+      if (env_magic == NV_BRIDGE_ENV_MAGIC && env_len > 0 && env_len <= (NV_BRIDGE_ENV_SIZE - 8U)) {
+         const char *p = (const char *)(env_blk + 8);
+         const char *end = p + env_len;
+         while (p < end && *p) {
+            size_t slen = strnlen(p, (size_t)(end - p));
+            if (slen == 0 || (p + slen) >= end) break;
+            const char *eq = memchr(p, '=', slen);
+            if (eq && eq > p) {
+               char key[128];
+               size_t klen = (size_t)(eq - p);
+               if (klen < sizeof(key)) {
+                  memcpy(key, p, klen);
+                  key[klen] = '\0';
+                  const char *val = eq + 1;
+                  setenv(key, val, 1);
+                  fprintf(stderr, "[nvidia-vkd] host env %s=%s\n", key, val);
+               }
+            }
+            p += slen + 1;
+         }
+      }
    }
 
    /* Check libnvidia-rtcore & libcuda loadability for diagnostics */
