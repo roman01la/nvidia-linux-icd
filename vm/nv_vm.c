@@ -1485,6 +1485,12 @@ int main(int argc, char **argv) {
     bool with_gpu = false;
     const char *daemon_sock = NULL;
 
+    const char *env_cpus = getenv("NV_VM_CPUS");
+    if (env_cpus && env_cpus[0]) {
+        int n = atoi(env_cpus);
+        if (n >= 1 && n <= MAX_VCPUS) g_num_cpus = (uint32_t)n;
+    }
+
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--gpu") == 0) {
             with_gpu = true;

@@ -25,6 +25,12 @@ void     nv_vkd_perf_sc_close(uint32_t width, uint32_t height);
 /* Entrypoints implemented by d3d12_vkd.c */
 uint64_t d3d12_vkd_fence_get_completed(void *d3d12_fence);
 void     d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen);
+uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
+                                       uint32_t rp, uint32_t wp,
+                                       const volatile uint32_t *wp_ptr,
+                                       uint64_t *out_recs, bool *out_hit_ring_barrier);
+void     d3d12_vkd_cl_pool_join_all(void);
+uint64_t d3d12_vkd_cl_workers_busy_ticks(void);
 int      d3d12_vkd_dispatch_rpc(uint64_t session_id, uint32_t op,
                                 uint8_t *body, uint32_t blen,
                                 uint8_t **out_resp, uint32_t *out_rlen,

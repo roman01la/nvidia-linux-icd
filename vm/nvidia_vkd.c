@@ -904,6 +904,110 @@ static void *vkd_ring_worker_main(void *arg) {
    uint32_t irq_seq = 0;
    bool had_work = false;
    uint64_t local_recs = 0;
+
+   /* Dedicated window-batched slot 15 loop: zero overhead on single-CL flushes,
+    * chunked self+helper multi-core replay on multi-CL bursts, and per-window
+    * g_stat_ring_busy_ticks[15] updates for accurate [d3d12-gpu-ts] s15 accounting! */
+   if (w->slot == 15U) {
+      for (;;) {
+         uint32_t rp = 0;
+         const struct nvk_vkd_ring_rec *first_rec = nvk_vkd_ring_peek(w->view, &rp, &irq_seq, &had_work);
+         if (!first_rec) {
+            d3d12_vkd_cl_pool_join_all();
+            d3d12_vkd_flush_pending_queues();
+            break;
+         }
+
+         for (;;) {
+            uint32_t wp = __atomic_load_n(&w->view.hdr->write_pos, __ATOMIC_ACQUIRE);
+            if (rp == wp) break;
+
+            uint64_t bt0 = nvk_vkd_cntvct();
+            uint32_t rp_commit = rp;
+            uint64_t win_recs = 0;
+            bool hit_ring_barrier = false;
+            rp = d3d12_vkd_slot15_drain_window(w->view.data, w->view.mask, rp, wp,
+                                               &w->view.hdr->write_pos,
+                                               &win_recs, &hit_ring_barrier);
+            local_recs += win_recs;
+
+            if (__builtin_expect(hit_ring_barrier, 0)) {
+               struct nvk_vkd_ring_rec *rec =
+                  (struct nvk_vkd_ring_rec *)(w->view.data + (rp & w->view.mask));
+               uint32_t rsz = rec->rec_size;
+               d3d12_vkd_cl_pool_join_all();
+               d3d12_vkd_note_multiring();
+               d3d12_vkd_flush_pending_queues();
+               if (rp != rp_commit) {
+                  nvk_vkd_ring_consume(w->view, rp_commit, rp - rp_commit);
+                  rp_commit = rp;
+               }
+               __atomic_fetch_add(&g_stat_ring_busy_ticks[15], nvk_vkd_cntvct() - bt0, __ATOMIC_RELAXED);
+               if (rec->payload_len >= sizeof(struct d3d12_w_ring_barrier)) {
+                  struct d3d12_w_ring_barrier bar;
+                  memcpy(&bar, (const uint8_t *)(rec + 1), sizeof(bar));
+                  uint32_t rem = bar.mask & ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U) & ~(1U << 15U);
+                  uint32_t spins = 0;
+                  while (rem) {
+                     if (g_stop || __atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&w->view.hdr->closed, __ATOMIC_ACQUIRE))
+                        break;
+                     uint32_t next_rem = 0;
+                     for (uint32_t s = 0; s < NVK_VKD_TOTAL_RING_SLOTS; s++) {
+                        if (!(rem & (1U << s))) continue;
+                        struct vkd_ring_worker *tw = &g_d3d12_ring_workers[s];
+                        if (!tw->started || !tw->view.hdr) continue;
+                        uint32_t trp = __atomic_load_n(&tw->view.hdr->read_pos, __ATOMIC_ACQUIRE);
+                        if ((int32_t)(trp - bar.target_wp[s]) < 0 &&
+                            !__atomic_load_n(&tw->view.hdr->closed, __ATOMIC_ACQUIRE)) {
+                           next_rem |= (1U << s);
+                        }
+                     }
+                     rem = next_rem;
+                     if (!rem) break;
+                     if (spins < 4000U) { __asm__ __volatile__("yield" ::: "memory"); }
+                     else if (spins < 8000U) { sched_yield(); }
+                     else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+                     spins++;
+                  }
+               }
+               rp += rsz;
+               local_recs++;
+               bt0 = nvk_vkd_cntvct();
+            } else if (rp == rp_commit && rp != wp) {
+               /* Non-D3D12 record on slot 15 */
+               struct nvk_vkd_ring_rec *rec =
+                  (struct nvk_vkd_ring_rec *)(w->view.data + (rp & w->view.mask));
+               if (rec->opcode != NVK_VKD_REC_WRAP && rec->opcode != NVK_VKD_REC_SYNC_MARKER && rec->payload_len > 0) {
+                  int64_t rv = 0;
+                  vkd_gen_dispatch(w->ds->client, &w->ds->procs, rec->opcode,
+                                   (uint8_t *)(rec + 1), rec->payload_len, NULL, &rv);
+                  local_recs++;
+               }
+               rp += rec->rec_size;
+            }
+
+            /* Update busy ticks per window so [d3d12-gpu-ts] s15_ticks reflects every submit! */
+            __atomic_fetch_add(&g_stat_ring_busy_ticks[15], nvk_vkd_cntvct() - bt0, __ATOMIC_RELAXED);
+
+            /* If we caught up to write_pos, flush any remaining micro-submits before advancing read_pos */
+            uint32_t wp_now = __atomic_load_n(&w->view.hdr->write_pos, __ATOMIC_ACQUIRE);
+            if (rp == wp_now)
+               d3d12_vkd_flush_pending_queues();
+            if (rp != rp_commit)
+               nvk_vkd_ring_consume(w->view, rp_commit, rp - rp_commit);
+            if (local_recs >= 256U || rp == wp_now) {
+               __atomic_fetch_add(&g_stat_ring_recs, local_recs, __ATOMIC_RELAXED);
+               local_recs = 0;
+            }
+            if (rp == wp_now) break;
+         }
+      }
+      if (local_recs > 0)
+         __atomic_fetch_add(&g_stat_ring_recs, local_recs, __ATOMIC_RELAXED);
+      return NULL;
+   }
+
    for (;;) {
       uint32_t rp = 0;
       const struct nvk_vkd_ring_rec *first_rec = nvk_vkd_ring_peek(w->view, &rp, &irq_seq, &had_work);
@@ -967,7 +1071,7 @@ static void *vkd_ring_worker_main(void *arg) {
             uint8_t *pay = (uint8_t *)(rec + 1);
             if (D3D12_IS_OP(op)) {
                d3d12_vkd_dispatch_ring(op, pay, plen);
-               if (op == D3D12_OP_QUEUE_SIGNAL || op == D3D12_OP_SC_PRESENT)
+               if (op == D3D12_OP_SC_PRESENT)
                   flush_now = true;
             } else if (op == 0xFFFF000DU /* END_CMDBUF */) {
                if (plen >= 8 && w->ds->procs.vkEndCommandBuffer) {
@@ -3426,18 +3530,23 @@ static void *telemetry_thread_main(void *arg) {
               (unsigned long long)(dws / 5), (unsigned long long)(dcu / 5), top_str, rtop_str);
       {
          static uint64_t p_rb[NVK_VKD_TOTAL_RING_SLOTS];
+         static uint64_t p_clw = 0;
          double freq5 = (double)nvk_vkd_cntfrq() * 5.0;
          uint64_t b15 = __atomic_load_n(&g_stat_ring_busy_ticks[15], __ATOMIC_RELAXED);
          double pct15 = 100.0 * (double)(b15 - p_rb[15]) / freq5;
          p_rb[15] = b15;
+         uint64_t bclw = d3d12_vkd_cl_workers_busy_ticks();
+         double pct_clw = 100.0 * (double)(bclw - p_clw) / freq5;
+         p_clw = bclw;
          double sum_cmd = 0.0;
          for (uint32_t si = 0; si < 15U; si++) {
             uint64_t b = __atomic_load_n(&g_stat_ring_busy_ticks[si], __ATOMIC_RELAXED);
             sum_cmd += 100.0 * (double)(b - p_rb[si]) / freq5;
             p_rb[si] = b;
          }
-         if (pct15 > 0.1 || sum_cmd > 0.1) {
-            fprintf(stderr, "[nv-ring-busy] slot15=%.1f%% cmd_slots_sum=%.1f%%\n", pct15, sum_cmd);
+         if (pct15 > 0.1 || pct_clw > 0.1 || sum_cmd > 0.1) {
+            fprintf(stderr, "[nv-ring-busy] slot15=%.1f%% cl_workers=%.1f%% cmd_slots_sum=%.1f%%\n",
+                    pct15, pct_clw, sum_cmd);
          }
       }
       d3d12_vkd_log_prof_5s();
