@@ -31,6 +31,7 @@ int      d3d12_vkd_dispatch_rpc(uint64_t session_id, uint32_t op,
                                 int64_t *out_hr);
 void     d3d12_vkd_destroy_session(uint64_t session_id);
 void     d3d12_vkd_flush_pending_queues(void);
+void     d3d12_vkd_note_multiring(void);
 void     d3d12_vkd_log_prof_5s(void);
 
 extern __thread uint32_t g_tls_last_d3d_op;

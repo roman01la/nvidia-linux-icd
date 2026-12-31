@@ -909,12 +909,12 @@ static void *vkd_ring_worker_main(void *arg) {
       const struct nvk_vkd_ring_rec *first_rec = nvk_vkd_ring_peek(w->view, &rp, &irq_seq, &had_work);
       if (!first_rec) break;
 
-      /* Snapshot write_pos once and drain up to 512 records without bouncing producer cache line! */
+      /* Snapshot write_pos once and drain up to 2048 records without bouncing producer cache line! */
       uint64_t bt0 = nvk_vkd_cntvct();
       uint32_t wp = __atomic_load_n(&w->view.hdr->write_pos, __ATOMIC_ACQUIRE);
       uint32_t rp_commit = rp;
       uint32_t batch_cnt = 0;
-      while (rp != wp && batch_cnt < 512U) {
+      while (rp != wp && batch_cnt < 2048U) {
          struct nvk_vkd_ring_rec *rec =
             (struct nvk_vkd_ring_rec *)(w->view.data + (rp & w->view.mask));
          uint32_t rsz = rec->rec_size;
@@ -928,8 +928,9 @@ static void *vkd_ring_worker_main(void *arg) {
          if (op == D3D12_OP_RING_BARRIER && plen >= sizeof(struct d3d12_w_ring_barrier)) {
             /* Commit all records consumed BEFORE this barrier so sibling ring workers
              * waiting on our slot observe read_pos advance (deadlock-free DAG!). */
+            d3d12_vkd_note_multiring();
             if (w->slot == 15U) d3d12_vkd_flush_pending_queues();
-            if (rp > rp_commit) {
+            if (rp != rp_commit) {
                nvk_vkd_ring_consume(w->view, rp_commit, rp - rp_commit);
                rp_commit = rp;
             }
@@ -939,6 +940,9 @@ static void *vkd_ring_worker_main(void *arg) {
             uint32_t rem = bar.mask & ((1U << NVK_VKD_TOTAL_RING_SLOTS) - 1U) & ~(1U << w->slot);
             uint32_t spins = 0;
             while (rem) {
+               if (g_stop || __atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE) ||
+                   __atomic_load_n(&w->view.hdr->closed, __ATOMIC_ACQUIRE))
+                  break;
                uint32_t next_rem = 0;
                for (uint32_t s = 0; s < NVK_VKD_TOTAL_RING_SLOTS; s++) {
                   if (!(rem & (1U << s))) continue;
@@ -4020,8 +4024,11 @@ int main(void) {
    }
    if (g_d3d12_ring_active) {
       for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++) {
-         if (g_d3d12_ring_workers[i].started) {
+         if (g_d3d12_ring_workers[i].started)
             __atomic_store_n(&g_d3d12_ring_workers[i].view.hdr->closed, 1U, __ATOMIC_RELEASE);
+      }
+      for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++) {
+         if (g_d3d12_ring_workers[i].started) {
             pthread_join(g_d3d12_ring_workers[i].thread, NULL);
             g_d3d12_ring_workers[i].started = false;
          }
