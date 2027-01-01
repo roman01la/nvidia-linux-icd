@@ -1,15 +1,16 @@
 # nvidia-linux-icd
 
-> **Full Setup Guide:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete end-to-end hardware, macOS/Recovery OS, kext, and Windows gaming setup guide.
+> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete hardware, macOS/Recovery OS, and gaming setup guide, or install **[`NVGPU-macOS-1.2.6-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
 
 Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), kernel bridge (`nvbridge.ko`), and guest Vulkan/D3D12 daemon (`nvidia-vkd` + `d3d12_vkd.c`) that runs the **official NVIDIA ARM64 Linux 620.85.02 Vulkan ICD** and **native ARM64 Linux VKD3D-Proton 3.2** directly against an external **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, 12 GB GDDR7)** passed through from Apple Silicon macOS via [`NVGPUDirect.kext`](https://github.com/roman01la/nvgpu-apple-kext).
 
-This repository is part of a four-repo stack:
+This repository is part of the five-repo NVGPU stack:
 
 - **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` v1.2.4 (BAR0/ReBAR BAR1/BAR2 passthrough, DART DMA, primary ISR), GSP-RM compute stack, and `nvgpu-brokerd`.
-- **nvidia-linux-icd** *(this repo)* — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), `nvbridge.ko`, and `nvidia-vkd` / `d3d12_vkd.c` running official NVIDIA 620.85.02 ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2 (the default `NVK_BACKEND=nvidia-linux-d3d12` backend in `win-stack`).
-- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK (`NVK_BACKEND=nvk`).
+- **nvidia-linux-icd** *(this repo)* — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), `nvbridge.ko`, and `nvidia-vkd` / `d3d12_vkd.c` running official NVIDIA 620.85.02 ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2.
+- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal `libvulkan_nouveau.dylib`.
 - **[win-stack](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and verification tests.
+- **[nvgpu-installer](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (automatic first-run runtime setup, live MetalFX / 2× FG / HUD controls, and self-updater).
 
 ---
 
@@ -46,8 +47,9 @@ flowchart TB
 ## Key Features
 
 - **Direct Stage-2 PCIe Passthrough (`vm/nv_vm.c`):** Maps RTX 5070 BAR0 (`64 MiB`), ReBAR BAR1 (up to `4096 MiB`), and BAR2 (`32 MiB`) directly into the ARM64 guest via `hv_vm_map`, paired with `2016 MiB` of 1:1 DART-mapped DMA RAM, `8192 MiB` of demand-paged `ZONE_NORMAL` CPU RAM, GICv3 MSI/IRQ injection, and clean PSCI shutdown with verified GSP RISC-V halt (`CPUCTL=0x00000410`).
-- **Native ARM64 VKD3D-Proton 3.2 Server (`vm/d3d12_vkd.c`):** Runs the entire D3D12→Vulkan translation layer and DXIL→SPIR-V compilation natively on ARM64 inside the VM (off Rosetta 2), fed by lock-free SPSC rings and zero-IPC fence polling via shared `sem_pool`.
-- **Transparent GDDR7 VRAM Shadowing for `VK_EXT_descriptor_heap` (`DH-VRAM V2`):** Mirrors shader-visible descriptor heaps into 12 GB GDDR7 VRAM via a dedicated hardware Copy Engine (`TRANSFER`) `VkQueue` with 4 KiB dirty-page bitmap tracking, full Tier 3 `1,041,451`-descriptor hardware support, and demand-paged anonymous `mmap` + `vkCmdUpdateBuffer`/4 MiB staging ring fallback for oversized (`> 64 MiB`) descriptor heaps (`0 B` CMA pressure).
+- **Native ARM64 VKD3D-Proton 3.2 Server & Parallel Multi-Allocator Replay (`vm/d3d12_vkd.c`):** Runs the entire D3D12→Vulkan translation layer and DXIL→SPIR-V compilation natively on ARM64 inside the VM (off Rosetta 2). Fuses graphics state+draw (`D3D12_OP_CL_GFX_DRAW_PACK`), compute state+dispatch (`D3D12_OP_CL_COMP_DISPATCH_PACK`), and mixed descriptor streams (`D3D12_OP_DESC_STREAM`), bin-packs multi-allocator `VkCommandBuffer` recording across parallel ARM64 `cl_workers` lanes while overlapping `slot15` descriptor updates, elides completed-fence `QueueWait` ops via zero-IPC `sem_pool`, and compiles PSOs asynchronously on a background worker pool.
+- **Stage-1 `4 KiB` NEON Shadow Page Hashing & `DH-VRAM V2` Descriptor Shadowing:** Mirrors shader-visible `VK_EXT_descriptor_heap` heaps and hot `UPLOAD` buffers into 12 GB GDDR7 VRAM over a dedicated hardware Copy Engine (`TRANSFER`) `VkQueue`. Combines `4 KiB` Stage-1 NEON page-hash pre-filtering on coarse VB/IB/SRV sweeps with a zero-hash fast path on scattered `256B` bump-ring CBVs, plus demand-paged anonymous `mmap` + `4 MiB` staging ring fallback for oversized (`> 64 MiB`) descriptor heaps (`0 B` CMA pressure).
+- **Multi-Process Client Isolation & Automatic NVML `P0` Boost (`vm/nv_vm_daemon.c`, `vm/nvidia_vkd.c`):** Isolates per-process Unix socket and shared-memory ring sessions across multi-launcher trees (e.g. Steam → Rockstar Games Launcher → DX12 game) and automatically locks RTX 5070 `P0` performance clocks + persistence mode while swapchains are active.
 - **2:1 `YCoCg-422` GPU Compute WSI Readback:** Packs swapchain frames on an async compute queue into 2:1 `YCoCg-422` (`~3.83 MB/frame` at `1728×1117`, cutting USB4 PCIe TX bandwidth in half) for sub-0.2 ms Metal presentation on the host Mac display.
 - **Full Blackwell Vulkan Extension Coverage (75 Device Extensions):** Exposes `VK_EXT_descriptor_heap`, `VK_EXT_device_generated_commands`, `VK_KHR_device_address_commands`, `VK_KHR_maintenance11`, `VK_EXT/NV_ray_tracing_invocation_reorder` (SER), `VK_KHR_opacity_micromap` (OMM), `VK_NV_ray_tracing_linear_swept_spheres`, `VK_NV_memory_decompression`, `VK_KHR_cooperative_matrix`, and `VK_NVX_binary_import` (powering DLSS 4 Super Resolution and 2×–4× Multi-Frame Generation).
 - **Dirty-Aware Persistent Shader & Pipeline Cache (`vm/nv_vm_daemon.c`, `vm/nvidia_vkd.c`):** Persists both NVIDIA's `GLCache` and `vkd3d-proton`'s SPIR-V pipeline cache in `~/.cache/nvidia-linux-icd/glcache.pack` using `23 MiB` streaming chunks (~680 ms restore for 1.2 GiB) and an order-independent `(count, size, mtime)` fingerprint that skips re-packing on clean exit when unchanged.
@@ -61,13 +63,13 @@ flowchart TB
 | --- | --- |
 | `Makefile` | Builds host `build/nv-vm`, guest `build/nvidia-vkd` (via `zig cc` `aarch64-linux-gnu.2.36`), `daemon-assets` (`initrd_vkd.cpio` + `nv_vm_vkd.dtb`), and bring-up tests. |
 | `vm/nv_vm.c` | Hypervisor.framework ARM64 VMM (vCPU loop, GICv3, PL011 UART, Stage-2 BAR/RAM mapping, PCIe/GSP teardown). |
-| `vm/nv_vm_daemon.c`, `.h` | Host `/tmp/nvk_vkd.sock` relay, direct shared-memory channel/ring handoff, and persistent `glcache.pack` sync. |
-| `vm/nvidia_vkd.c` | Guest ARM64 daemon: 16 concurrent RPC channel workers, Vulkan thunk server, CMA slab pool, zero-IPC `sem_pool`, and streaming cache sync. |
-| `vm/d3d12_vkd.c`, `.h` | Guest native ARM64 VKD3D-Proton 3.2 D3D12 server, `DH-VRAM V2` shadowing, 2:1 `YCoCg-422` WSI pack, and DLSS/NVX/OMM extensions. |
+| `vm/nv_vm_daemon.c`, `.h` | Host `/tmp/nvk_vkd.sock` multi-client relay, isolated shared-memory channel/ring handoff, and persistent `glcache.pack` sync. |
+| `vm/nvidia_vkd.c` | Guest ARM64 daemon: 16 concurrent RPC channel workers, Vulkan thunk server, CMA slab pool, zero-IPC `sem_pool`, NVML `P0` boost, and streaming cache sync. |
+| `vm/d3d12_vkd.c`, `.h` | Guest native ARM64 VKD3D-Proton 3.2 server: fused `GfxDrawPack`/`CompDispPk`/`DescStream` replay, parallel LPT `cl_workers`, Stage-1 `4 KiB` shadow hashing, `DH-VRAM V2`, 2:1 `YCoCg-422` WSI pack, and DLSS/NVX/OMM extensions. |
 | `vm/build_initrd.py`, `vm/gen_dtb.py` | Packages guest kernel modules, NVIDIA 620.85.02 firmware/ICD, and `nvidia-vkd` into zstd initrd + flattened device tree. |
 | `vm/vkd3d-cross/` | Zig cross-compilation wrappers and Meson cross file for building `libvkd3d-proton.a` targeting `aarch64-linux-gnu.2.36`. |
 | `linux-guest/nvbridge/` | Guest Linux kernel module (`nvbridge.ko`) exposing the host↔guest shared-memory bridge, IRQ doorbell, and CMA slab allocator. |
-| `src/`, `tests/` | Early user-mode ELF/TLS loader prototypes (`elf_loader.c`, `linux_shim.c`, `test_m1_icd.c`). |
+| `vm/test_*.c` | Guest/host Vulkan, RT/DLSS thunk, and VKD3D-Proton bring-up verification tests. |
 
 ---
 
