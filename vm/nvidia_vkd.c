@@ -1704,7 +1704,8 @@ static void destroy_dev_state(struct vkd_dev_state *ds) {
       for (uint32_t i = 0; i < NVK_VKD_TOTAL_RING_SLOTS; i++) {
          if (ds->workers[i].started) pthread_join(ds->workers[i].thread, NULL);
       }
-      __atomic_store_n(&g_ctrl->ring_active, 0U, __ATOMIC_RELEASE);
+      if (!g_d3d12_ring_active)
+         __atomic_store_n(&g_ctrl->ring_active, 0U, __ATOMIC_RELEASE);
       ds->owns_ring = false;
    }
    if (ds->procs.vkDeviceWaitIdle) ds->procs.vkDeviceWaitIdle(ds->dev);

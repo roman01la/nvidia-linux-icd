@@ -81,7 +81,7 @@ Proprietary NVIDIA driver blobs, Linux kernel binaries, rootfs archives, and bui
 - `zig` (tested with `0.17.1`, override via `ZIG=/path/to/zig`) for cross-compiling `aarch64-linux-gnu.2.36` guest binaries and `libvkd3d-proton.a`.
 - `vendor/nv620/` — extracted ARM64 userspace libraries from NVIDIA Linux driver `620.85.02` (`libGLX_nvidia.so`, `libnvidia-glcore.so`, `libnvidia-gpucomp.so`, `libnvidia-rtcore.so`, `nvidia_icd.json`, etc.).
 - `linux-guest/` — ARM64 Linux kernel `Image`, minimal `rootfs/`, `firmware/` (`gsp_ga10x.bin`), and built `modules/` (`nvidia.ko`, `nvidia-uvm.ko`, `nvbridge.ko`).
-- `build/vkd3d-arm64-linux/` — VKD3D-Proton 3.2 cross-built with `vm/vkd3d-cross/aarch64-linux-zig.txt` (with [`win-stack/d3d12-vm-proxy/vkd3d-proton-dh-vram.patch`](https://github.com/roman01la/win-stack/blob/main/d3d12-vm-proxy/vkd3d-proton-dh-vram.patch) applied to `libs/vkd3d/device.c`).
+- `build/vkd3d-arm64-linux/` — VKD3D-Proton 3.2 cross-built with `vm/vkd3d-cross/aarch64-linux-zig.txt` (with [`win-stack/d3d12-vm-proxy/vkd3d-proton-dh-vram.patch`](https://github.com/roman01la/win-stack/blob/main/d3d12-vm-proxy/vkd3d-proton-dh-vram.patch) applied to `libs/vkd3d/`).
 
 ---
 
