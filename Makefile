@@ -10,7 +10,7 @@ VKD3D_ARM64 = $(BUILD)/vkd3d-arm64-linux
 
 BUILD = build
 
-all: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/test_m1_guest $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos $(BUILD)/libnv_ioctl_trace.so
+all: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -61,9 +61,6 @@ $(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_y
 $(BUILD)/m3_shaders.h: vm/gen_m3_shaders.py | $(BUILD)
 	python3 vm/gen_m3_shaders.py $@
 
-$(BUILD)/test_m1_guest: vm/test_m1_guest.c | $(BUILD)
-	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 $< -ldl -lpthread -o $@
-
 $(BUILD)/test_m2_gpu: vm/test_m2_gpu.c | $(BUILD)
 	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 $< -ldl -lpthread -o $@
 
@@ -74,15 +71,6 @@ $(BUILD)/test_m3_vk_linux: vm/test_m3_vk.c $(BUILD)/m3_shaders.h | $(BUILD)
 $(BUILD)/test_m3_vk_macos: vm/test_m3_vk.c $(BUILD)/m3_shaders.h | $(BUILD)
 	$(CC) -arch arm64 -O2 -Wall -Wextra \
 	  -I$(MESA_ROOT)/include -I$(BUILD) vm/test_m3_vk.c -ldl -lm -lpthread -o $@
-
-$(BUILD)/libnv_ioctl_trace.so: vm/nv_ioctl_trace.c | $(BUILD)
-	$(ZIG) cc -target aarch64-linux-gnu.2.36 -shared -fPIC -O2 $< -ldl -o $@
-
-$(BUILD)/initrd.cpio: $(BUILD)/test_m1_guest $(BUILD)/libnv_ioctl_trace.so vm/build_initrd.py
-	python3 vm/build_initrd.py
-
-$(BUILD)/nv_vm.dtb: $(BUILD)/initrd.cpio vm/gen_dtb.py
-	python3 vm/gen_dtb.py $(BUILD)/initrd.cpio $@
 
 $(BUILD)/initrd_gpu.cpio: $(BUILD)/test_m2_gpu vm/build_initrd.py linux-guest/modules/nvidia.ko
 	python3 vm/build_initrd.py --gpu
@@ -102,9 +90,6 @@ $(BUILD)/initrd_vkd.cpio: $(BUILD)/nvidia-vkd vm/build_initrd.py linux-guest/mod
 $(BUILD)/nv_vm_vkd.dtb: $(BUILD)/initrd_vkd.cpio vm/gen_dtb.py
 	python3 vm/gen_dtb.py $(BUILD)/initrd_vkd.cpio $@ --gpu
 
-test-vm: $(BUILD)/nv-vm $(BUILD)/nv_vm.dtb $(BUILD)/initrd.cpio
-	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm.dtb $(BUILD)/initrd.cpio
-
 test-gpu: $(BUILD)/nv-vm $(BUILD)/nv_vm_gpu.dtb $(BUILD)/initrd_gpu.cpio
 	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm_gpu.dtb $(BUILD)/initrd_gpu.cpio --gpu
 
@@ -116,4 +101,4 @@ daemon-assets: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/nv_vm_vkd.dtb $(BUILD
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all daemon-assets test-vm test-gpu test-m3 clean
+.PHONY: all daemon-assets test-gpu test-m3 clean

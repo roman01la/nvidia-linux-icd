@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build a self-contained uncompressed newc initramfs containing Debian glibc,
-busybox, unmodified NVIDIA 620.85.02 ARM64 Vulkan .so libraries, and either:
-  - default (M1B): test_m1_guest + libnv_ioctl_trace.so
-  - --gpu   (M2):  nvidia.ko + gsp_ga10x.bin firmware + test_m2_gpu (NO shims!)"""
+"""Build a self-contained initramfs containing Debian glibc, busybox,
+unmodified NVIDIA 620.85.02 ARM64 Vulkan/CUDA libraries, and either:
+  - --daemon (default): nvidia.ko + nvidia-uvm.ko + nvbridge.ko + nvidia-vkd
+  - --gpu    (M2/M3):   nvidia.ko + gsp_ga10x.bin firmware + test_m2_gpu / test_m3_vk"""
 import os
 import stat
 import sys
@@ -13,26 +13,10 @@ ROOTFS    = PROJ / "linux-guest" / "rootfs"
 VENDOR    = PROJ / "vendor" / "nv620"
 MODULES   = PROJ / "linux-guest" / "modules"
 FIRMWARE  = PROJ / "linux-guest" / "firmware"
-GUEST_M1  = PROJ / "build" / "test_m1_guest"
 GUEST_M2  = PROJ / "build" / "test_m2_gpu"
 GUEST_M3  = PROJ / "build" / "test_m3_vk_linux"
 GUEST_D3D12 = PROJ / "build" / "test_vkd3d_guest.stripped"
 GUEST_VKD = PROJ / "build" / "nvidia-vkd"
-
-INIT_M1B = b"""#!/bin/sh
-export PATH=/bin:/usr/bin:/sbin:/usr/sbin
-export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu
-export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libnv_ioctl_trace.so
-/bin/busybox mount -t proc proc /proc
-/bin/busybox mount -t sysfs sysfs /sys
-/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/busybox mkdir -p /tmp
-/bin/test_m1_guest
-RC=$?
-echo "[init] test_m1_guest exited with RC=$RC"
-/bin/busybox sync
-/bin/busybox poweroff -f
-"""
 
 INIT_M2_GPU = b"""#!/bin/sh
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin
@@ -250,9 +234,10 @@ def main():
     gpu_mode = ("--gpu" in sys.argv[1:])
     daemon_mode = ("--daemon" in sys.argv[1:])
     d3d12_test = ("--d3d12-test" in sys.argv[1:])
-    if daemon_mode or d3d12_test:
-        gpu_mode = True
-    out_cpio = PROJ / "build" / ("initrd_vkd.cpio" if daemon_mode else ("initrd_gpu.cpio" if gpu_mode else "initrd.cpio"))
+    if not gpu_mode and not d3d12_test:
+        daemon_mode = True
+    gpu_mode = True
+    out_cpio = PROJ / "build" / ("initrd_vkd.cpio" if daemon_mode else "initrd_gpu.cpio")
     out_cpio.parent.mkdir(parents=True, exist_ok=True)
     cb = CpioBuilder(out_cpio)
 
@@ -318,11 +303,6 @@ def main():
             elif ("--m3" in sys.argv[1:]) and GUEST_M3.exists():
                 cb.add_file("bin/test_m3_vk", GUEST_M3.read_bytes(), 0o755)
             cb.add_file("init", INIT_M2_GPU, 0o755)
-    else:
-        cb.add_file("usr/lib/aarch64-linux-gnu/libnv_ioctl_trace.so",
-                    (PROJ / "build" / "libnv_ioctl_trace.so").read_bytes(), 0o755)
-        cb.add_file("bin/test_m1_guest", GUEST_M1.read_bytes(), 0o755)
-        cb.add_file("init", INIT_M1B, 0o755)
 
     cb.finish()
     raw_sz = out_cpio.stat().st_size
