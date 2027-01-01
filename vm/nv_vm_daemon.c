@@ -59,7 +59,7 @@ static pthread_cond_t             g_resp_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t                   g_kick_seq = 0;
 
 /* Session tracking (mirrors nvk_vkd.c multi-socket sessions!) */
-#define MAX_SESSIONS 64
+#define MAX_SESSIONS 512
 struct host_sess {
     uint64_t sid;
     int      refs;
@@ -69,7 +69,7 @@ static uint64_t                   g_next_sid = 1;
 static struct host_sess           g_sessions[MAX_SESSIONS];
 
 /* Active client sockets for clean drain on shutdown */
-#define MAX_CLIENTS 128
+#define MAX_CLIENTS 1024
 static pthread_mutex_t            g_cli_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t             g_cli_cond = PTHREAD_COND_INITIALIZER;
 static int                        g_cli_socks[MAX_CLIENTS];
@@ -600,7 +600,12 @@ static void handle_set_app_cache(const uint8_t *buf, uint32_t len) {
 static bool cli_register(int fd) {
     pthread_mutex_lock(&g_cli_mtx);
     bool ok = !g_daemon_stop && g_cli_cnt < MAX_CLIENTS;
-    if (ok) g_cli_socks[g_cli_cnt++] = fd;
+    if (ok) {
+        g_cli_socks[g_cli_cnt++] = fd;
+    } else if (!g_daemon_stop) {
+        fprintf(stderr, "[nv-vm-daemon] WARN: MAX_CLIENTS (%d) reached, rejecting client fd=%d\n",
+                MAX_CLIENTS, fd);
+    }
     pthread_mutex_unlock(&g_cli_mtx);
     return ok;
 }
@@ -796,7 +801,7 @@ static void *accept_thread_main(void *arg) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, g_sock_path, sizeof(addr.sun_path) - 1);
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 256) != 0) {
         fprintf(stderr, "[nv-vm-daemon] bind/listen('%s') failed: %s\n", g_sock_path, strerror(errno));
         close(lfd);
         return NULL;

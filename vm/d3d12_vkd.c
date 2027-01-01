@@ -114,7 +114,12 @@ struct d3d12_up_rec {
    uint8_t   q_mask;        /* bit0=DIRECT, bit1=COMPUTE, bit2=CreateCBV/shared */
    uint64_t  owner_gfx_q;   /* single DIRECT queue allowed inline dirty_p4k_gfx on vram_res */
    uint64_t  last_copy_seq; /* last g_sh_copy_seq referencing this buffer */
+   uint64_t  last_dh_sync_val; /* last unified g_dh_sync_val referencing this buffer */
    uint64_t  last_q_seq[2]; /* last per-queue [DIRECT/COMPUTE] seq referencing this buffer */
+   uint64_t  vk_buf_h;      /* underlying concurrent VkBuffer handle (for >= 2 MiB buffers) */
+   uint64_t  vram_vk_buf_h; /* underlying concurrent VRAM shadow VkBuffer handle */
+   uint32_t  vk_pend_refs;  /* active references in g_sh_vk_pend[] preventing premature zombie reap */
+   uint32_t  bypass_hash_left; /* remaining flushes bypassing 256B NEON hash on >=75%-dirty bump rings */
    bool      addrefd;
    bool      dead;
    bool      seen_touched;
@@ -448,8 +453,49 @@ static struct d3d12_up_rec *g_up_tab[D3D12_MAX_UP_TRACK];
 static struct d3d12_up_range g_up_rng[D3D12_MAX_UP_TRACK];
 static uint64_t g_up_va_min = UINT64_MAX;
 static uint64_t g_up_va_max = 0;
+static uint64_t g_up_h_min = UINT64_MAX;
+static uint64_t g_up_h_max = 0;
+static uint64_t g_up_h_bloom = 0;
 static uint32_t g_up_cnt = 0;
 static uint64_t g_ts_best_direct_q = 0;
+
+static inline uint64_t up_h_bloom_mask(uint64_t h) {
+   uint32_t b0 = (uint32_t)((h ^ (h >> 19)) & 63ULL);
+   uint32_t b1 = (uint32_t)(((h >> 7) ^ (h >> 29)) & 63ULL);
+   return (1ULL << b0) | (1ULL << b1);
+}
+
+static void up_rebuild_h_bounds_locked(void) {
+   uint64_t mn = UINT64_MAX, mx = 0, bl = 0;
+   for (uint32_t i = 0; i < g_up_cnt; i++) {
+      uint64_t h = g_up_tab[i]->handle;
+      if (h < mn) mn = h;
+      if (h > mx) mx = h;
+      bl |= up_h_bloom_mask(h);
+   }
+   g_up_h_min = mn;
+   g_up_h_max = mx;
+   g_up_h_bloom = bl;
+}
+
+static inline struct d3d12_up_rec *up_find_res_fast(uint64_t handle, uint32_t *mru) {
+   uint32_t n = g_up_cnt;
+   if (__builtin_expect(n == 0 || handle < g_up_h_min || handle > g_up_h_max, 1))
+      return NULL;
+   uint64_t mask = up_h_bloom_mask(handle);
+   if (__builtin_expect((g_up_h_bloom & mask) != mask, 1))
+      return NULL;
+   uint32_t m = *mru;
+   if (m < n && g_up_tab[m]->handle == handle)
+      return g_up_tab[m];
+   for (uint32_t i = 0; i < n; i++) {
+      if (g_up_tab[i]->handle == handle) {
+         *mru = i;
+         return g_up_tab[i];
+      }
+   }
+   return NULL;
+}
 
 static void up_rng_insert_locked(struct d3d12_up_rec *r, uint32_t old_n) {
    uint32_t lo = 0, hi = old_n;
@@ -525,6 +571,7 @@ static struct d3d12_q_sh *g_q_sh_tab[D3D12_MAX_QUEUES];
 static uint32_t g_q_sh_cnt = 0;
 static int g_shadow_cbv_en = -1;
 static int g_shadow_ccbv_en = -1;
+static int g_shadow_csrv_en = -1;
 static int g_shadow_vb_en = -1;
 
 static uint64_t g_gart_cbv = 0, g_gart_vb = 0, g_gart_ib = 0, g_gart_srv = 0;
@@ -535,7 +582,7 @@ static uint64_t g_gart_ccbv_total = 0, g_gart_csrv_total = 0, g_gart_srv_total =
 static uint64_t g_vk_mt_bytes[8] = {0};
 static uint64_t g_sh_copy_ops = 0, g_sh_copy_bytes = 0, g_sh_alloc_cnt = 0, g_sh_submits = 0;
 static uint64_t g_sh_pages_chk = 0, g_sh_pages_dirty = 0;
-static uint64_t g_sh_ccbv_rew = 0, g_sh_vb_rew = 0;
+static uint64_t g_sh_ccbv_rew = 0, g_sh_csrv_rew = 0, g_sh_vb_rew = 0;
 
 static inline bool shadow_cbv_enabled(void) {
    if (g_shadow_cbv_en < 0) {
@@ -543,10 +590,12 @@ static inline bool shadow_cbv_enabled(void) {
       g_shadow_cbv_en = (e && e[0] == '0') ? 0 : 1;
       const char *ec = getenv("NV_D3D12_SHADOW_CCBV");
       g_shadow_ccbv_en = (g_shadow_cbv_en && !(ec && ec[0] == '0')) ? 1 : 0;
+      const char *es = getenv("NV_D3D12_SHADOW_CSRV");
+      g_shadow_csrv_en = (g_shadow_cbv_en && !(es && es[0] == '0')) ? 1 : 0;
       const char *ev = getenv("NV_D3D12_SHADOW_VB");
       g_shadow_vb_en = (g_shadow_cbv_en && !(ev && ev[0] == '0')) ? 1 : 0;
-      fprintf(stderr, "[d3d12-vkd] Unified GDDR7 VRAM Shadowing V6.5 (strict submit-time per-Q inline vs HW DMA COPY CE, rcbv=%d ccbv=%d vb=%d max=%lluMB): %s\n",
-              g_shadow_cbv_en, g_shadow_ccbv_en, g_shadow_vb_en,
+      fprintf(stderr, "[d3d12-vkd] Unified GDDR7 VRAM Shadowing V6.6 (strict submit-time per-Q inline vs HW DMA COPY CE, rcbv=%d ccbv=%d csrv=%d vb=%d max=%lluMB): %s\n",
+              g_shadow_cbv_en, g_shadow_ccbv_en, g_shadow_csrv_en, g_shadow_vb_en,
               (unsigned long long)(D3D12_SH_MAX_BYTES >> 20),
               g_shadow_cbv_en ? "ENABLED" : "DISABLED");
    }
@@ -555,6 +604,10 @@ static inline bool shadow_cbv_enabled(void) {
 static inline bool shadow_ccbv_enabled(void) {
    if (__builtin_expect(g_shadow_cbv_en < 0, 0)) shadow_cbv_enabled();
    return g_shadow_ccbv_en != 0;
+}
+static inline bool shadow_csrv_enabled(void) {
+   if (__builtin_expect(g_shadow_cbv_en < 0, 0)) shadow_cbv_enabled();
+   return g_shadow_csrv_en != 0;
 }
 static inline bool shadow_vb_enabled(void) {
    if (__builtin_expect(g_shadow_cbv_en < 0, 0)) shadow_cbv_enabled();
@@ -955,6 +1008,9 @@ static void up_track_add(uint64_t dev_handle, uint64_t handle, uint64_t gpu_va, 
       uint32_t old_n = g_up_cnt;
       g_up_tab[g_up_cnt++] = r;
       up_rng_insert_locked(r, old_n);
+      if (handle < g_up_h_min) g_up_h_min = handle;
+      if (handle > g_up_h_max) g_up_h_max = handle;
+      g_up_h_bloom |= up_h_bloom_mask(handle);
    } else {
       free(r);
    }
@@ -962,8 +1018,13 @@ static void up_track_add(uint64_t dev_handle, uint64_t handle, uint64_t gpu_va, 
    pthread_rwlock_unlock(&g_up_rwl);
 }
 
+static uint64_t dh_get_completed_sync_val(void);
+static void dh_resolve_shadow_vk_bufs(uint64_t src_va, uint64_t dst_va, uint64_t sz,
+                                      uint64_t *out_src_buf, uint64_t *out_dst_buf);
+
 static void sh_reap_zombies_locked(void) {
    uint64_t done_copy = g_sh_copy_fence ? ID3D12Fence_GetCompletedValue(g_sh_copy_fence) : UINT64_MAX;
+   uint64_t done_dh = dh_get_completed_sync_val();
    uint64_t done_q[2] = { UINT64_MAX, UINT64_MAX };
    for (uint32_t i = 0; i < g_q_sh_cnt; i++) {
       struct d3d12_q_sh *qs = g_q_sh_tab[i];
@@ -975,7 +1036,9 @@ static void sh_reap_zombies_locked(void) {
    struct d3d12_up_rec **pp = &g_up_zombies;
    while (*pp) {
       struct d3d12_up_rec *r = *pp;
-      if (r->last_copy_seq <= done_copy &&
+      if (__atomic_load_n(&r->vk_pend_refs, __ATOMIC_ACQUIRE) == 0U &&
+          r->last_copy_seq <= done_copy &&
+          __atomic_load_n(&r->last_dh_sync_val, __ATOMIC_ACQUIRE) <= done_dh &&
           r->last_q_seq[0] <= done_q[0] &&
           r->last_q_seq[1] <= done_q[1]) {
          *pp = r->zombie_next;
@@ -1024,6 +1087,7 @@ static void up_track_del(uint64_t handle) {
          struct d3d12_up_rec *r = g_up_tab[i];
          g_up_tab[i] = g_up_tab[--g_up_cnt];
          up_rng_remove_locked(r, g_up_cnt);
+         up_rebuild_h_bounds_locked();
          __atomic_store_n(&r->dead, true, __ATOMIC_RELEASE);
          for (uint32_t j = 0; j < g_sh_active_cnt; j++) {
             if (g_sh_active_tab[j] == r) {
@@ -1097,13 +1161,16 @@ static bool up_track_hit_va(uint64_t va, uint64_t len) {
 
 static bool up_track_hit_res(uint64_t handle, bool is_copy, uint64_t off, uint64_t len) {
    if (!handle) return false;
-   pthread_rwlock_wrlock(&g_up_rwl);
-   int32_t found = -1;
-   for (uint32_t i = 0; i < g_up_cnt; i++) {
-      if (g_up_tab[i]->handle == handle) { found = (int32_t)i; break; }
+   static __thread uint32_t mru = 0;
+   uint32_t seq0 = __atomic_load_n(&g_up_seq, __ATOMIC_ACQUIRE);
+   if (__builtin_expect(!(seq0 & 1U), 1)) {
+      struct d3d12_up_rec *fast = up_find_res_fast(handle, &mru);
+      if (__builtin_expect(!fast, 1) && __atomic_load_n(&g_up_seq, __ATOMIC_ACQUIRE) == seq0)
+         return false;
    }
-   if (found >= 0) {
-      struct d3d12_up_rec *r = g_up_tab[found];
+   pthread_rwlock_wrlock(&g_up_rwl);
+   struct d3d12_up_rec *r = up_find_res_fast(handle, &mru);
+   if (r) {
       if (is_copy) { r->hits_copy++; r->copy_bytes += len; }
       else {
          r->hits_shader++;
@@ -1114,7 +1181,7 @@ static bool up_track_hit_res(uint64_t handle, bool is_copy, uint64_t off, uint64
       }
    }
    pthread_rwlock_unlock(&g_up_rwl);
-   return found >= 0;
+   return r != NULL;
 }
 
 static inline void sh_mark_dirty_slots(struct d3d12_up_rec *r, uint32_t s0, uint32_t s1, bool mark_ever) {
@@ -1216,6 +1283,8 @@ static bool sh_ensure_vram_locked(struct d3d12_up_rec *r) {
    if (FAILED(hr) || !vres) return false;
    uint64_t vva = ID3D12Resource_GetGPUVirtualAddress(vres);
    if (!vva) { ID3D12Resource_Release(vres); return false; }
+   if (r->size >= (2ULL << 20))
+      dh_resolve_shadow_vk_bufs(r->va_start, vva, r->size, &r->vk_buf_h, &r->vram_vk_buf_h);
 
    uint64_t *shash = calloc((size_t)ns * 2U, sizeof(uint64_t));
    uint64_t *vbits = calloc(nw, sizeof(uint64_t));
@@ -1429,6 +1498,173 @@ static uint64_t sh_rewrite_ccbv(uint64_t va, uint64_t sz) {
    pthread_rwlock_unlock(&g_up_rwl);
    __atomic_fetch_add(&g_sh_ccbv_rew, 1, __ATOMIC_RELAXED);
    return out_va;
+}
+
+static inline uint32_t dxgi_srv_format_bytes(DXGI_FORMAT fmt) {
+   switch (fmt) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+   case DXGI_FORMAT_R32G32B32A32_FLOAT:
+   case DXGI_FORMAT_R32G32B32A32_UINT:
+   case DXGI_FORMAT_R32G32B32A32_SINT:
+      return 16U;
+   case DXGI_FORMAT_R32G32B32_TYPELESS:
+   case DXGI_FORMAT_R32G32B32_FLOAT:
+   case DXGI_FORMAT_R32G32B32_UINT:
+   case DXGI_FORMAT_R32G32B32_SINT:
+      return 12U;
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+   case DXGI_FORMAT_R16G16B16A16_FLOAT:
+   case DXGI_FORMAT_R16G16B16A16_UNORM:
+   case DXGI_FORMAT_R16G16B16A16_UINT:
+   case DXGI_FORMAT_R16G16B16A16_SNORM:
+   case DXGI_FORMAT_R16G16B16A16_SINT:
+   case DXGI_FORMAT_R32G32_TYPELESS:
+   case DXGI_FORMAT_R32G32_FLOAT:
+   case DXGI_FORMAT_R32G32_UINT:
+   case DXGI_FORMAT_R32G32_SINT:
+   case DXGI_FORMAT_R32G8X24_TYPELESS:
+   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+      return 8U;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+   case DXGI_FORMAT_R10G10B10A2_UINT:
+   case DXGI_FORMAT_R11G11B10_FLOAT:
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+   case DXGI_FORMAT_R8G8B8A8_UINT:
+   case DXGI_FORMAT_R8G8B8A8_SNORM:
+   case DXGI_FORMAT_R8G8B8A8_SINT:
+   case DXGI_FORMAT_R16G16_TYPELESS:
+   case DXGI_FORMAT_R16G16_FLOAT:
+   case DXGI_FORMAT_R16G16_UNORM:
+   case DXGI_FORMAT_R16G16_UINT:
+   case DXGI_FORMAT_R16G16_SNORM:
+   case DXGI_FORMAT_R16G16_SINT:
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_R32_FLOAT:
+   case DXGI_FORMAT_R32_UINT:
+   case DXGI_FORMAT_R32_SINT:
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      return 4U;
+   case DXGI_FORMAT_R8G8_TYPELESS:
+   case DXGI_FORMAT_R8G8_UNORM:
+   case DXGI_FORMAT_R8G8_UINT:
+   case DXGI_FORMAT_R8G8_SNORM:
+   case DXGI_FORMAT_R8G8_SINT:
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_R16_FLOAT:
+   case DXGI_FORMAT_R16_UNORM:
+   case DXGI_FORMAT_R16_UINT:
+   case DXGI_FORMAT_R16_SNORM:
+   case DXGI_FORMAT_R16_SINT:
+   case DXGI_FORMAT_B5G6R5_UNORM:
+   case DXGI_FORMAT_B5G5R5A1_UNORM:
+   case DXGI_FORMAT_B4G4R4A4_UNORM:
+      return 2U;
+   case DXGI_FORMAT_R8_TYPELESS:
+   case DXGI_FORMAT_R8_UNORM:
+   case DXGI_FORMAT_R8_UINT:
+   case DXGI_FORMAT_R8_SNORM:
+   case DXGI_FORMAT_R8_SINT:
+   case DXGI_FORMAT_A8_UNORM:
+      return 1U;
+   default:
+      return 0U;
+   }
+}
+
+/* Cap per-view dirty span at 8 MiB so whole-heap bindless ByteAddressBuffer views
+ * never mark an entire 128 MiB UPLOAD ring dirty on every view creation. */
+#define D3D12_SH_CSRV_MAX_SPAN (8ULL << 20)
+
+static inline bool sh_srv_buffer_byte_range(const D3D12_SHADER_RESOURCE_VIEW_DESC *d,
+                                            uint64_t res_size,
+                                            uint64_t *out_off, uint64_t *out_sz) {
+   if (!d || d->ViewDimension != D3D12_SRV_DIMENSION_BUFFER || d->Buffer.NumElements == 0U)
+      return false;
+   uint64_t elem_b = 0;
+   if (d->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)
+      elem_b = 4ULL;
+   else if (d->Buffer.StructureByteStride > 0U)
+      elem_b = (uint64_t)d->Buffer.StructureByteStride;
+   else
+      elem_b = (uint64_t)dxgi_srv_format_bytes(d->Format);
+   if (elem_b == 0ULL || elem_b > D3D12_SH_CSRV_MAX_SPAN)
+      return false;
+   if (d->Buffer.FirstElement > (UINT64_MAX / elem_b))
+      return false;
+   uint64_t off = d->Buffer.FirstElement * elem_b;
+   uint64_t sz = (uint64_t)d->Buffer.NumElements * elem_b;
+   if (off >= res_size || sz == 0ULL || sz > D3D12_SH_CSRV_MAX_SPAN)
+      return false;
+   if (off + sz > res_size)
+      sz = res_size - off;
+   *out_off = off;
+   *out_sz = sz;
+   return true;
+}
+
+/* Rewrite CreateShaderResourceView Buffer SRVs from UPLOAD GART -> GDDR7 VRAM shadow!
+ * Eliminates 57k-71k/s live SM PCIe Non-Posted Read-Request + Completion TLPs in RDR2! */
+static ID3D12Resource *sh_rewrite_csrv_res(ID3D12Resource *real_res,
+                                           const D3D12_SHADER_RESOURCE_VIEW_DESC *d) {
+   if (!real_res || !d || d->ViewDimension != D3D12_SRV_DIMENSION_BUFFER || !shadow_csrv_enabled())
+      return real_res;
+   uint64_t rh = (uint64_t)(uintptr_t)real_res;
+   static __thread uint32_t mru = 0;
+
+   uint32_t seq0 = __atomic_load_n(&g_up_seq, __ATOMIC_ACQUIRE);
+   if (__builtin_expect(!(seq0 & 1U), 1)) {
+      struct d3d12_up_rec *r = up_find_res_fast(rh, &mru);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__builtin_expect(!r, 1)) {
+         if (__atomic_load_n(&g_up_seq, __ATOMIC_ACQUIRE) == seq0)
+            return real_res;
+      } else if (r->vram_res && r->dirty_bits && (r->q_mask & 4U)) {
+         uint64_t off = 0, sz = 0;
+         if (!sh_srv_buffer_byte_range(d, r->size, &off, &sz))
+            return real_res;
+         ID3D12Resource *vres = r->vram_res;
+         if (__builtin_expect(__atomic_load_n(&g_up_seq, __ATOMIC_ACQUIRE) == seq0, 1)) {
+            uint32_t s0 = (uint32_t)(off >> 8);
+            uint32_t s1 = (uint32_t)((off + sz - 1ULL) >> 8);
+            sh_mark_dirty_slots(r, s0, s1, sz <= 65536ULL);
+            __atomic_fetch_add(&g_sh_csrv_rew, 1, __ATOMIC_RELAXED);
+            return vres;
+         }
+      }
+   }
+
+   /* Slow path: lazy GDDR7 shadow creation, shared promotion, or concurrent table update */
+   pthread_rwlock_wrlock(&g_up_rwl);
+   struct d3d12_up_rec *r = up_find_res_fast(rh, &mru);
+   if (!r || !r->cpu_ptr || r->size > D3D12_SH_MAX_BYTES) {
+      pthread_rwlock_unlock(&g_up_rwl);
+      return real_res;
+   }
+   uint64_t off = 0, sz = 0;
+   if (!sh_srv_buffer_byte_range(d, r->size, &off, &sz) || !sh_ensure_vram_locked(r)) {
+      pthread_rwlock_unlock(&g_up_rwl);
+      return real_res;
+   }
+   uint8_t old_qm = r->q_mask;
+   r->q_mask |= 4U;
+   if (!(old_qm & 4U)) sh_promote_to_shared_locked(r);
+   uint32_t s0 = (uint32_t)(off >> 8);
+   uint32_t s1 = (uint32_t)((off + sz - 1ULL) >> 8);
+   sh_mark_dirty_slots(r, s0, s1, sz <= 65536ULL);
+   ID3D12Resource *vres = r->vram_res;
+   pthread_rwlock_unlock(&g_up_rwl);
+   __atomic_fetch_add(&g_sh_csrv_rew, 1, __ATOMIC_RELAXED);
+   return vres;
 }
 
 static inline bool sh_cl_record_vbrng(struct d3d12_cl_sh *cs, struct d3d12_up_rec *r,
@@ -1933,6 +2169,8 @@ static void sh_pool_init_once(void) {
    g_sh_pool_ok = all_ok;
 }
 
+static bool dh_enqueue_shadow_ce_copies(const struct sh_copy_span *spans, uint32_t cnt);
+
 /* ExecuteCommandLists wrapper: Unified V6.3:
  * - Pure RootCBV buffers: per-queue private 4KB inline sl->cl (0 extra vkQueueSubmit2, ~1.2k merged ops/s!)
  * - Shared CCBV/VB buffers: 2-stage 4KB->256B NEON + dedicated Hardware DMA COPY CE (0% SM usage!) */
@@ -2223,8 +2461,10 @@ static void sh_queue_exec(uint64_t q_h, uint32_t count, const uint64_t *hs, ID3D
          }
       }
 
-      /* Step 2B: Drain 2-level dirty_sum/dirty_bits across shared CCBV/VB buffers -> jobs[] -> 4T NEON hash!
-       * Skip on pure copy/barrier/query submits (!any_shader_or_ia) so non-shader CLs never stall on CCBV CE! */
+      /* Step 2B: Drain 2-level dirty_sum/dirty_bits across shared CCBV/VB/SRV buffers.
+       * Adaptive bump-ring bypass: on >= 4 MiB ring buffers whose 256B probe dirty ratio is >= 75%
+       * (e.g. RDR2's 94%-dirty 128 MiB UPLOAD ring), bit-run coalesce dirty_bits directly to CE DMA
+       * for 63 flushes without reading cpu_ptr, NEON hashing, or waking the 4T condvar pool! */
       struct sh_word_job jobs_stk[256];
       struct sh_word_job *jobs = jobs_stk;
       uint32_t n_jobs = 0, cap_jobs = 256U;
@@ -2255,6 +2495,7 @@ static void sh_queue_exec(uint64_t q_h, uint32_t count, const uint64_t *hs, ID3D
                jobs[n_jobs].r = r; jobs[n_jobs].w = w; jobs[n_jobs].bits = bits; n_jobs++;
             }
          } else {
+            uint32_t r_j0 = n_jobs;
             for (uint32_t sw = 0; sw < r->n_sum; sw++) {
                uint64_t sbits = __atomic_exchange_n(&r->dirty_sum[sw], 0ULL, __ATOMIC_ACQ_REL);
                while (sbits) {
@@ -2274,6 +2515,67 @@ static void sh_queue_exec(uint64_t q_h, uint32_t count, const uint64_t *hs, ID3D
                   }
                   jobs[n_jobs].r = r; jobs[n_jobs].w = w; jobs[n_jobs].bits = bits; n_jobs++;
                }
+            }
+            /* Hybrid bump-ring bypass: skip 256B NEON hashing ONLY on partial (< 16 KiB) bump-ring
+             * CBV/SRV dirty words, while routing any full 16 KiB (~0ULL) word or whole-buffer overflow
+             * through 4 KiB Stage-1 NEON page-hash filtering so unchanged VB/IB/SRV spans never push
+             * multi-MB DMA stalls across Thunderbolt PCIe! */
+            if (r->size >= (4ULL << 20) && r->bypass_hash_left > 0U &&
+                r->full_dirty_gen != ep && n_jobs > r_j0) {
+               r->bypass_hash_left--;
+               uint32_t out_j = r_j0;
+               uint32_t run_s = UINT32_MAX, run_e = 0;
+               for (uint32_t j = r_j0; j < n_jobs; j++) {
+                  if (jobs[j].bits == ~0ULL) {
+                     /* Full 16 KiB word: keep in jobs[] for 4 KiB Stage-1 NEON page-hash filtering! */
+                     if (run_s != UINT32_MAX) {
+                        uint64_t roff = (uint64_t)run_s << 8, rend = (uint64_t)run_e << 8;
+                        if (rend > r->size) rend = r->size;
+                        if (rend > roff) sh_push_span(&ce_spans, &ce_cnt, &ce_cap, ce_stk, r, r->vram_res, roff, rend - roff, 0ULL, &ce_bytes);
+                        run_s = UINT32_MAX;
+                     }
+                     jobs[out_j++] = jobs[j];
+                     continue;
+                  }
+                  uint32_t w = jobs[j].w;
+                  uint64_t bits = jobs[j].bits;
+                  r->valid_bits[w] &= ~bits;
+                  uint32_t wbase = w << 6;
+                  if (run_s != UINT32_MAX && run_e != wbase) {
+                     uint64_t roff = (uint64_t)run_s << 8, rend = (uint64_t)run_e << 8;
+                     if (rend > r->size) rend = r->size;
+                     if (rend > roff) sh_push_span(&ce_spans, &ce_cnt, &ce_cap, ce_stk, r, r->vram_res, roff, rend - roff, 0ULL, &ce_bytes);
+                     run_s = UINT32_MAX;
+                  }
+                  while (bits) {
+                     uint32_t b0 = (uint32_t)__builtin_ctzll(bits);
+                     uint64_t shifted = bits >> b0;
+                     uint32_t rlen = (shifted == ~0ULL) ? (64U - b0) : (uint32_t)__builtin_ctzll(~shifted);
+                     if (b0 + rlen > 64U) rlen = 64U - b0;
+                     uint64_t rmask = (rlen == 64U) ? ~0ULL : (((1ULL << rlen) - 1ULL) << b0);
+                     bits &= ~rmask;
+                     uint32_t rs = wbase + b0, re = rs + rlen;
+                     if (rs >= r->n_slots) break;
+                     if (re > r->n_slots) re = r->n_slots;
+                     if (run_s != UINT32_MAX && run_e == rs) {
+                        run_e = re;
+                     } else {
+                        if (run_s != UINT32_MAX) {
+                           uint64_t roff = (uint64_t)run_s << 8, rend = (uint64_t)run_e << 8;
+                           if (rend > r->size) rend = r->size;
+                           if (rend > roff) sh_push_span(&ce_spans, &ce_cnt, &ce_cap, ce_stk, r, r->vram_res, roff, rend - roff, 0ULL, &ce_bytes);
+                        }
+                        run_s = rs;
+                        run_e = re;
+                     }
+                  }
+               }
+               if (run_s != UINT32_MAX) {
+                  uint64_t roff = (uint64_t)run_s << 8, rend = (uint64_t)run_e << 8;
+                  if (rend > r->size) rend = r->size;
+                  if (rend > roff) sh_push_span(&ce_spans, &ce_cnt, &ce_cap, ce_stk, r, r->vram_res, roff, rend - roff, 0ULL, &ce_bytes);
+               }
+               n_jobs = out_j;
             }
          }
       }
@@ -2334,6 +2636,13 @@ static void sh_queue_exec(uint64_t q_h, uint32_t count, const uint64_t *hs, ID3D
                if (rend > roff) sh_push_span(&ce_spans, &ce_cnt, &ce_cap, ce_stk, prev_r, prev_r->vram_res, roff, rend - roff, 0ULL, &ce_bytes);
             }
          }
+         if (p_chk >= 32ULL && p_chk <= 4096ULL && p_dirty * 4ULL >= p_chk * 3ULL) {
+            for (uint32_t j = 0; j < n_jobs; j++) {
+               struct d3d12_up_rec *jr = jobs[j].r;
+               if (jr && !jr->ever_bits && jr->size >= (4ULL << 20))
+                  jr->bypass_hash_left = 63U;
+            }
+         }
          if (jobs != jobs_stk) free(jobs);
       }
       if (p_chk) {
@@ -2374,7 +2683,14 @@ static void sh_queue_exec(uint64_t q_h, uint32_t count, const uint64_t *hs, ID3D
    }
    uint64_t tot_b = ce_bytes + in_bytes;
 
-   /* Step 3A: Submit shared CCBV/VB spans to dedicated Hardware DMA COPY CE queue (0% SM usage!) */
+   /* Step 3A: Unified Vulkan Copy Engine Fast Path (fuses UPLOAD shadow DMA + Descriptor-Heap DMA
+    * onto g_dh_xfer_q in ONE VkCommandBuffer + ONE g_dh_sync_sem wait, zero D3D12 COPY queue submit!).
+    * Falls back to g_sh_copy_q only for < 2 MiB sub-allocated UPLOAD buffers. */
+   if (ce_cnt > 0 && qs && qs->q_idx < 2U && dh_enqueue_shadow_ce_copies(ce_spans, ce_cnt)) {
+      __atomic_fetch_add(&g_sh_copy_ops, ce_cnt, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&g_sh_copy_bytes, ce_bytes, __ATOMIC_RELAXED);
+      ce_cnt = 0;
+   }
    if (ce_cnt > 0 && qs && qs->q_idx < 2U && sh_ensure_copy_q_locked(qs->dev_handle)) {
       struct d3d12_q_sh_slot *csl = &g_sh_copy_slots[g_sh_copy_next_slot++ & (D3D12_Q_SH_SLOTS - 1U)];
       if (!csl->alloc) {
@@ -2768,24 +3084,45 @@ static void sh_queue_wait_coalesced(uint64_t q_h, uint64_t fence_h, uint64_t val
    if (!__atomic_load_n(&g_multiring_seen, __ATOMIC_ACQUIRE)) {
       pthread_mutex_lock(&g_qcoal_mtx);
       struct d3d12_q_sh *target_qs = NULL;
-      bool any_pend_for_fence = false;
-      bool has_rewind = false;
+      bool self_pend_any = false;
+      bool self_pend_ge_val = false;
+      bool other_pend_any = false;
+      bool other_pend_le_val = false;
       for (uint32_t i = 0; i < g_q_sh_cnt; i++) {
          struct d3d12_q_sh *qs = g_q_sh_tab[i];
          if (qs->q_handle == q_h) target_qs = qs;
+      }
+      for (uint32_t i = 0; i < g_q_sh_cnt; i++) {
+         struct d3d12_q_sh *qs = g_q_sh_tab[i];
          for (uint32_t k = 0; k < qs->pend_sig_cnt; k++) {
             if (qs->pend_sigs[k].fence_handle == fence_h) {
-               any_pend_for_fence = true;
-               if (qs->pend_sigs[k].value < val) has_rewind = true;
+               uint64_t sv = qs->pend_sigs[k].value;
+               if (qs == target_qs) {
+                  self_pend_any = true;
+                  if (sv >= val) self_pend_ge_val = true;
+               } else {
+                  other_pend_any = true;
+                  if (sv <= val) other_pend_le_val = true;
+               }
             }
          }
       }
-      if (!any_pend_for_fence && !has_rewind) {
+      /* Case A: Same-queue monotonic self-wait (q_h itself queued Signal(fence_h, >= val)
+       * and no other queue has pending signals on fence_h). A D3D12 queue executes in strict
+       * FIFO order with itself, so flushing target_qs + calling Wait on itself only splits batches! */
+      if (self_pend_ge_val && !other_pend_any) {
+         if (target_qs && (target_qs->pend_cnt > 0 || target_qs->pend_sig_cnt > 0) &&
+             (d3d_cntvct() - target_qs->first_pend_tick) >= (d3d_cntfrq() / 12500ULL))
+            sh_flush_qs_locked(target_qs);
+         pthread_mutex_unlock(&g_qcoal_mtx);
+         __atomic_fetch_add(&g_q_wait_elided, 1ULL, __ATOMIC_RELAXED);
+         return;
+      }
+      /* Case B: No pending signal <= val on any queue (even if another queue already queued
+       * Signal(fence_h, val + 1) for a later step!). If GPU has already completed >= val, elide! */
+      if (!other_pend_le_val && !self_pend_any) {
          uint64_t cur_v = ID3D12Fence_GetCompletedValue((ID3D12Fence *)(uintptr_t)fence_h);
          if (cur_v >= val) {
-            /* Fence has already reached val on GPU/CPU: elide vkQueueSubmit2 semaphore wait!
-             * Still kick target_qs if pending work has aged >= 80 us so long CPU descriptor
-             * recording bursts never starve an idle GPU! */
             if (target_qs && (target_qs->pend_cnt > 0 || target_qs->pend_sig_cnt > 0) &&
                 (d3d_cntvct() - target_qs->first_pend_tick) >= (d3d_cntfrq() / 12500ULL))
                sh_flush_qs_locked(target_qs);
@@ -2860,6 +3197,8 @@ static const char *d3d_op_name(uint32_t idx) {
    case D3D12_OP_COPY_DESC_BATCH:    return "CopyDescBat";
    case D3D12_OP_COPY_DESC_MULTI:    return "CopyDescMul";
    case D3D12_OP_CREATE_CBV_BATCH:   return "CreateCBVBat";
+   case D3D12_OP_CREATE_SRV_BATCH:   return "CreateSRVBat";
+   case D3D12_OP_DESC_STREAM:        return "DescStream";
    case D3D12_OP_CREATE_GFX_PSO_ASYNC:    return "GfxPSOAsync";
    case D3D12_OP_CREATE_COMP_PSO_ASYNC:   return "CmpPSOAsync";
    case D3D12_OP_CREATE_PSO_STREAM_ASYNC: return "StmPSOAsync";
@@ -2918,6 +3257,7 @@ static const char *d3d_op_name(uint32_t idx) {
    case D3D12_OP_CL_GFX_DRAW_PACK:       return "GfxDrawPack";
    case D3D12_OP_CL_DRAW_IDX_BATCH:      return "DrawIdxBat";
    case D3D12_OP_CL_EXEC_IND_BATCH:      return "ExecIndBat";
+   case D3D12_OP_CL_COMP_DISPATCH_PACK:  return "CompDispPk";
    default: return NULL;
    }
 }
@@ -3056,26 +3396,28 @@ void d3d12_vkd_log_prof_5s(void) {
    uint64_t d_pchk = c_pchk - p_pchk; p_pchk = c_pchk;
    uint64_t d_pdir = c_pdir - p_pdir; p_pdir = c_pdir;
    uint64_t sh_al  = __atomic_load_n(&g_sh_alloc_cnt, __ATOMIC_RELAXED);
-   static uint64_t p_ccbvt=0, p_csrvt=0, p_srvt=0, p_rtasup=0, p_ccrew=0, p_vbrew=0;
+   static uint64_t p_ccbvt=0, p_csrvt=0, p_srvt=0, p_rtasup=0, p_ccrew=0, p_csrew=0, p_vbrew=0;
    uint64_t c_ccbvt = __atomic_load_n(&g_gart_ccbv_total, __ATOMIC_RELAXED);
    uint64_t c_csrvt = __atomic_load_n(&g_gart_csrv_total, __ATOMIC_RELAXED);
    uint64_t c_srvt  = __atomic_load_n(&g_gart_srv_total, __ATOMIC_RELAXED);
    uint64_t c_rtup  = __atomic_load_n(&g_gart_rtas_up, __ATOMIC_RELAXED);
    uint64_t c_ccrew = __atomic_load_n(&g_sh_ccbv_rew, __ATOMIC_RELAXED);
+   uint64_t c_csrew = __atomic_load_n(&g_sh_csrv_rew, __ATOMIC_RELAXED);
    uint64_t c_vbrew = __atomic_load_n(&g_sh_vb_rew, __ATOMIC_RELAXED);
    uint64_t d_ccbvt = c_ccbvt - p_ccbvt; p_ccbvt = c_ccbvt;
    uint64_t d_csrvt = c_csrvt - p_csrvt; p_csrvt = c_csrvt;
    uint64_t d_srvt  = c_srvt  - p_srvt;  p_srvt  = c_srvt;
    uint64_t d_rtup  = c_rtup  - p_rtasup; p_rtasup = c_rtup;
    uint64_t d_ccrew = c_ccrew - p_ccrew; p_ccrew = c_ccrew;
+   uint64_t d_csrew = c_csrew - p_csrew; p_csrew = c_csrew;
    uint64_t d_vbrew = c_vbrew - p_vbrew; p_vbrew = c_vbrew;
-   fprintf(stderr, "[d3d12-gart] up_bufs=%u(%.1fMB) sh_uniq=%u(sz=%.1fMB) sh_vram=%llu sh_sub=%llu/s sl256=%llu/%llu sh_copy=%llu/s(%.1fMB/s) rew=(ccbv=%llu/s vb=%llu/s) | rcbv=%llu/%llu ccbv=%llu/%llu vb=%llu/%llu ib=%llu/%llu rsrv=%llu/%llu csrv=%llu/%llu ind=%llu/%llu copy=%llu(%.1fMB/s) | vkmt_MB=[%.0f,%.0f,%.0f,%.0f]\n",
+   fprintf(stderr, "[d3d12-gart] up_bufs=%u(%.1fMB) sh_uniq=%u(sz=%.1fMB) sh_vram=%llu sh_sub=%llu/s sl256=%llu/%llu sh_copy=%llu/s(%.1fMB/s) rew=(ccbv=%llu/s csrv=%llu/s vb=%llu/s) | rcbv=%llu/%llu ccbv=%llu/%llu vb=%llu/%llu ib=%llu/%llu rsrv=%llu/%llu csrv=%llu/%llu ind=%llu/%llu copy=%llu(%.1fMB/s) | vkmt_MB=[%.0f,%.0f,%.0f,%.0f]\n",
            up_cnt, (double)up_tot_b / (1024.0 * 1024.0),
            sh_uniq, (double)sh_tot_b / (1024.0 * 1024.0),
            (unsigned long long)sh_al, (unsigned long long)(d_ssub/5),
            (unsigned long long)(d_pdir/5), (unsigned long long)(d_pchk/5),
            (unsigned long long)(d_sops/5), (double)d_sb / (5.0 * 1024.0 * 1024.0),
-           (unsigned long long)(d_ccrew/5), (unsigned long long)(d_vbrew/5),
+           (unsigned long long)(d_ccrew/5), (unsigned long long)(d_csrew/5), (unsigned long long)(d_vbrew/5),
            (unsigned long long)(d_cbv/5), (unsigned long long)(d_cbvt/5),
            (unsigned long long)(d_ccbv/5), (unsigned long long)(d_ccbvt/5),
            (unsigned long long)(d_vb/5), (unsigned long long)(d_vbt/5),
@@ -3107,8 +3449,11 @@ void d3d12_vkd_log_prof_5s(void) {
 struct d3d12_cma_mem_rec {
    uint64_t handle;
    uint32_t slab_idx;
+   uint32_t mt_idx;
    uint64_t sub_off;
    uint64_t aligned_sz;
+   uint64_t orig_sz;
+   bool     is_cma;
    struct d3d12_cma_mem_rec *next;
 };
 
@@ -3450,6 +3795,99 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkEndCommandBuffer(VkCommandBuffe
    return g_vk_end_cb(cb);
 }
 
+#define VK_BIG_BUF_MAX 512U
+struct vk_big_buf_entry {
+   VkDevice        dev;
+   VkBuffer        buf;
+   VkDeviceAddress va;
+   VkDeviceSize    size;
+   bool            is_concurrent;
+};
+static struct vk_big_buf_entry g_vk_big_bufs[VK_BIG_BUF_MAX];
+
+struct sh_vk_pend_copy {
+   VkBuffer             src_buf;
+   VkBuffer             dst_buf;
+   VkDeviceSize         off;
+   VkDeviceSize         len;
+   struct d3d12_up_rec *rec;
+};
+static struct sh_vk_pend_copy *g_sh_vk_pend = NULL;
+static uint32_t                g_sh_vk_pend_cnt = 0;
+static uint32_t                g_sh_vk_pend_cap = 0;
+static uint32_t                g_sh_vk_pend_any = 0;
+
+static uint64_t dh_get_completed_sync_val(void) {
+   uint64_t v = UINT64_MAX;
+   pthread_mutex_lock(&g_dh_mtx);
+   if (g_dh_sync_dev && g_dh_sync_sem && g_vk_get_sem_val) {
+      uint64_t cur = 0;
+      if (g_vk_get_sem_val(g_dh_sync_dev, g_dh_sync_sem, &cur) == VK_SUCCESS)
+         v = cur;
+   }
+   pthread_mutex_unlock(&g_dh_mtx);
+   return v;
+}
+
+static void dh_resolve_shadow_vk_bufs(uint64_t src_va, uint64_t dst_va, uint64_t sz,
+                                      uint64_t *out_src_buf, uint64_t *out_dst_buf) {
+   *out_src_buf = 0ULL;
+   *out_dst_buf = 0ULL;
+   if (!src_va || !dst_va || sz < (2ULL << 20)) return;
+   pthread_mutex_lock(&g_dh_mtx);
+   uint64_t sb = 0ULL, db = 0ULL;
+   for (uint32_t i = 0; i < VK_BIG_BUF_MAX; i++) {
+      if (!g_vk_big_bufs[i].buf || !g_vk_big_bufs[i].is_concurrent) continue;
+      if (g_vk_big_bufs[i].va == src_va && g_vk_big_bufs[i].size >= sz)
+         sb = (uint64_t)(uintptr_t)g_vk_big_bufs[i].buf;
+      if (g_vk_big_bufs[i].va == dst_va && g_vk_big_bufs[i].size >= sz)
+         db = (uint64_t)(uintptr_t)g_vk_big_bufs[i].buf;
+   }
+   if (sb && db) {
+      *out_src_buf = sb;
+      *out_dst_buf = db;
+   }
+   pthread_mutex_unlock(&g_dh_mtx);
+}
+
+static bool dh_enqueue_shadow_ce_copies(const struct sh_copy_span *spans, uint32_t cnt) {
+   if (cnt == 0) return true;
+   for (uint32_t i = 0; i < cnt; i++) {
+      struct d3d12_up_rec *r = spans[i].rec;
+      if (!r || !r->vk_buf_h || !r->vram_vk_buf_h || spans[i].dst_res != r->vram_res)
+         return false;
+   }
+   pthread_mutex_lock(&g_dh_mtx);
+   if (!g_dh_xfer_q || !g_dh_xfer_dev || !g_vk_cmd_copy_buf) {
+      pthread_mutex_unlock(&g_dh_mtx);
+      return false;
+   }
+   if (g_sh_vk_pend_cnt + cnt > g_sh_vk_pend_cap) {
+      uint32_t nc = g_sh_vk_pend_cap ? g_sh_vk_pend_cap * 2U : 512U;
+      while (nc < g_sh_vk_pend_cnt + cnt) nc *= 2U;
+      struct sh_vk_pend_copy *np = realloc(g_sh_vk_pend, (size_t)nc * sizeof(*np));
+      if (!np) {
+         pthread_mutex_unlock(&g_dh_mtx);
+         return false;
+      }
+      g_sh_vk_pend = np;
+      g_sh_vk_pend_cap = nc;
+   }
+   for (uint32_t i = 0; i < cnt; i++) {
+      struct d3d12_up_rec *r = spans[i].rec;
+      __atomic_add_fetch(&r->vk_pend_refs, 1U, __ATOMIC_ACQ_REL);
+      struct sh_vk_pend_copy *dst = &g_sh_vk_pend[g_sh_vk_pend_cnt++];
+      dst->src_buf = (VkBuffer)(uintptr_t)r->vk_buf_h;
+      dst->dst_buf = (VkBuffer)(uintptr_t)r->vram_vk_buf_h;
+      dst->off = spans[i].off;
+      dst->len = spans[i].len;
+      dst->rec = r;
+   }
+   __atomic_store_n(&g_sh_vk_pend_any, 1U, __ATOMIC_RELEASE);
+   pthread_mutex_unlock(&g_dh_mtx);
+   return true;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkCreateBuffer(
    VkDevice device, const VkBufferCreateInfo *pCreateInfo,
    const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
@@ -3473,8 +3911,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkCreateBuffer(
          break;
       }
    }
-   if (!(u2_val & VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT))
+   if (!(u2_val & VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT)) {
+      if (pCreateInfo->size >= (2ULL << 20)) {
+         bool can_conc = (g_dh_xfer_q != VK_NULL_HANDLE && g_dh_xfer_dev == device && g_dh_qfam_cnt >= 2U);
+         bool is_conc = (pCreateInfo->sharingMode == VK_SHARING_MODE_CONCURRENT);
+         VkResult bvr = VK_ERROR_INITIALIZATION_FAILED;
+         if (can_conc && !is_conc) {
+            VkBufferCreateInfo bci = *pCreateInfo;
+            bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bci.queueFamilyIndexCount = g_dh_qfam_cnt;
+            bci.pQueueFamilyIndices = g_dh_qfam_list;
+            bvr = g_vk_create_buf(device, &bci, pAllocator, pBuffer);
+            if (bvr == VK_SUCCESS) is_conc = true;
+         }
+         if (bvr != VK_SUCCESS)
+            bvr = g_vk_create_buf(device, pCreateInfo, pAllocator, pBuffer);
+         if (bvr == VK_SUCCESS && pBuffer && *pBuffer) {
+            pthread_mutex_lock(&g_dh_mtx);
+            for (uint32_t i = 0; i < VK_BIG_BUF_MAX; i++) {
+               if (!g_vk_big_bufs[i].buf) {
+                  g_vk_big_bufs[i].dev = device;
+                  g_vk_big_bufs[i].buf = *pBuffer;
+                  g_vk_big_bufs[i].va = 0ULL;
+                  g_vk_big_bufs[i].size = pCreateInfo->size;
+                  g_vk_big_bufs[i].is_concurrent = is_conc;
+                  break;
+               }
+            }
+            pthread_mutex_unlock(&g_dh_mtx);
+         }
+         return bvr;
+      }
       return g_vk_create_buf(device, pCreateInfo, pAllocator, pBuffer);
+   }
 
    bool use_conc = (g_dh_xfer_q != VK_NULL_HANDLE && g_dh_xfer_dev == device && g_dh_qfam_cnt >= 2U);
    bool want_virt = (pCreateInfo->size > dh_virt_thresh_bytes());
@@ -3813,6 +4282,25 @@ static VKAPI_ATTR void VKAPI_CALL d3d_hook_vkDestroyBuffer(
       if (vmem) g_vk_free_mem(device, vmem, NULL);
       if (vcpu && vsz) munmap(vcpu, (size_t)vsz);
    }
+   if (buffer) {
+      pthread_mutex_lock(&g_dh_mtx);
+      for (uint32_t i = 0; i < VK_BIG_BUF_MAX; i++) {
+         if (g_vk_big_bufs[i].buf == buffer && g_vk_big_bufs[i].dev == device) {
+            memset(&g_vk_big_bufs[i], 0, sizeof(g_vk_big_bufs[i]));
+            break;
+         }
+      }
+      if (g_sh_vk_pend_cnt > 0) {
+         uint32_t dst_k = 0;
+         for (uint32_t k = 0; k < g_sh_vk_pend_cnt; k++) {
+            if (g_sh_vk_pend[k].src_buf != buffer && g_sh_vk_pend[k].dst_buf != buffer)
+               g_sh_vk_pend[dst_k++] = g_sh_vk_pend[k];
+         }
+         g_sh_vk_pend_cnt = dst_k;
+         if (dst_k == 0) __atomic_store_n(&g_sh_vk_pend_any, 0U, __ATOMIC_RELEASE);
+      }
+      pthread_mutex_unlock(&g_dh_mtx);
+   }
    g_vk_destroy_buf(device, buffer, pAllocator);
 }
 
@@ -3917,7 +4405,18 @@ static VKAPI_ATTR VkDeviceAddress VKAPI_CALL d3d_hook_vkGetBufferDeviceAddress(
             return g_dh_tab[i].vram_va;
       }
    }
-   return g_vk_get_bda(device, pInfo);
+   VkDeviceAddress bda = g_vk_get_bda(device, pInfo);
+   if (bda && pInfo && pInfo->buffer) {
+      pthread_mutex_lock(&g_dh_mtx);
+      for (uint32_t i = 0; i < VK_BIG_BUF_MAX; i++) {
+         if (g_vk_big_bufs[i].buf == pInfo->buffer && g_vk_big_bufs[i].dev == device) {
+            g_vk_big_bufs[i].va = bda;
+            break;
+         }
+      }
+      pthread_mutex_unlock(&g_dh_mtx);
+   }
+   return bda;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkWriteResourceDescriptorsEXT(
@@ -4508,7 +5007,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
          return svr;
       }
    }
-   if (submitCount == 0 || !pSubmits || __atomic_load_n(&g_dh_hwm, __ATOMIC_ACQUIRE) == 0)
+   if (submitCount == 0 || !pSubmits ||
+       (__atomic_load_n(&g_dh_hwm, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_load_n(&g_sh_vk_pend_any, __ATOMIC_ACQUIRE) == 0))
       return vk_qsubmit2_locked(queue, submitCount, pSubmits, fence);
 
    /* Find first submit that actually runs command buffers */
@@ -4540,13 +5041,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
    }
 
    /* Fast Path (V2): Dedicated hardware TRANSFER (Copy Engine) VkQueue!
-    * Copies overlap asynchronously with active graphics/compute shaders and NEVER
-    * cause cross-queue head-of-line blocking between DIRECT and ASYNC_COMPUTE. */
+    * Unified DMA batch: fuses both UPLOAD shadow buffer copies (g_sh_vk_pend) AND
+    * descriptor-heap shadow copies into ONE single VkCommandBuffer + ONE g_dh_sync_sem! */
    if (g_dh_xfer_q != VK_NULL_HANDLE && g_dh_xfer_dev == qs->dev) {
       uint64_t wait_sync_val = 0;
       uint64_t tot_slots = 0, tot_bytes = 0, tot_ops = 0;
+      uint32_t sh_vk_ops = 0;
+      bool has_sh_pend = (g_sh_vk_pend_cnt > 0);
       bool did_ce_submit = false;
-      if (any_dirty && dh_xfer_ensure_pool_locked(qs->dev)) {
+      if ((any_dirty || has_sh_pend) && dh_xfer_ensure_pool_locked(qs->dev)) {
          uint32_t cbi = g_dh_xfer_next_cb++ & (DH_Q_CBS - 1U);
          if (g_dh_xfer_cb_seq[cbi] > 0) {
             uint64_t dv = 0;
@@ -4571,9 +5074,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
             .pInheritanceInfo = NULL,
          };
          g_vk_begin_cb(xcb, &bi);
-         dh_record_dirty_copies_locked(qs->dev, xcb, true, &tot_slots, &tot_bytes, &tot_ops);
+         if (has_sh_pend) {
+            uint64_t next_sv = g_dh_sync_val + 1ULL;
+            VkBufferCopy bregs[256];
+            uint32_t nb = 0;
+            VkBuffer cur_s = VK_NULL_HANDLE, cur_d = VK_NULL_HANDLE;
+            for (uint32_t k = 0; k < g_sh_vk_pend_cnt; k++) {
+               struct sh_vk_pend_copy *pc = &g_sh_vk_pend[k];
+               if (pc->rec) {
+                  __atomic_store_n(&pc->rec->last_dh_sync_val, next_sv, __ATOMIC_RELEASE);
+                  __atomic_sub_fetch(&pc->rec->vk_pend_refs, 1U, __ATOMIC_RELEASE);
+               }
+               if ((pc->src_buf != cur_s || pc->dst_buf != cur_d || nb == 256U) && nb > 0) {
+                  g_vk_cmd_copy_buf(xcb, cur_s, cur_d, nb, bregs);
+                  sh_vk_ops++;
+                  nb = 0;
+               }
+               cur_s = pc->src_buf;
+               cur_d = pc->dst_buf;
+               bregs[nb].srcOffset = pc->off;
+               bregs[nb].dstOffset = pc->off;
+               bregs[nb].size = pc->len;
+               nb++;
+            }
+            if (nb > 0) {
+               g_vk_cmd_copy_buf(xcb, cur_s, cur_d, nb, bregs);
+               sh_vk_ops++;
+            }
+            g_sh_vk_pend_cnt = 0;
+            __atomic_store_n(&g_sh_vk_pend_any, 0U, __ATOMIC_RELEASE);
+         }
+         if (any_dirty)
+            dh_record_dirty_copies_locked(qs->dev, xcb, true, &tot_slots, &tot_bytes, &tot_ops);
          g_vk_end_cb(xcb);
-         if (tot_ops > 0) {
+         if (tot_ops > 0 || sh_vk_ops > 0) {
             uint64_t nval = ++g_dh_sync_val;
             g_dh_xfer_cb_seq[cbi] = nval;
             VkCommandBufferSubmitInfo cbi_s = {
@@ -4609,10 +5143,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
       pthread_mutex_unlock(&g_dh_mtx);
 
       if (did_ce_submit) {
-         __atomic_fetch_add(&g_dh_stat_syncs, 1, __ATOMIC_RELAXED);
-         __atomic_fetch_add(&g_dh_stat_slots, tot_slots, __ATOMIC_RELAXED);
-         __atomic_fetch_add(&g_dh_stat_bytes, tot_bytes, __ATOMIC_RELAXED);
-         __atomic_fetch_add(&g_dh_stat_ops, tot_ops, __ATOMIC_RELAXED);
+         if (sh_vk_ops > 0) __atomic_fetch_add(&g_sh_submits, 1, __ATOMIC_RELAXED);
+         if (tot_ops > 0) {
+            __atomic_fetch_add(&g_dh_stat_syncs, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_dh_stat_slots, tot_slots, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_dh_stat_bytes, tot_bytes, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_dh_stat_ops, tot_ops, __ATOMIC_RELAXED);
+         }
       }
 
       if (wait_sync_val == 0 || !wait_sem)
@@ -4631,7 +5168,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkQueueSubmit2(
       waits[nw - 1U].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
       waits[nw - 1U].semaphore = wait_sem;
       waits[nw - 1U].value = wait_sync_val;
-      waits[nw - 1U].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      /* Covers VERTEX_INPUT (shadowed VB/IB) + all shader stages (shadowed CBV/SRV + descriptor heaps);
+       * leaves TOP_OF_PIPE, DRAW_INDIRECT, COMMAND_PREPROCESS_EXT, and TRANSFER unblocked! */
+      waits[nw - 1U].stageMask =
+         VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+         VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
       subs[first_cb_sub].waitSemaphoreInfoCount = nw;
       subs[first_cb_sub].pWaitSemaphoreInfos = waits;
 
@@ -4870,6 +5414,13 @@ static VKAPI_ATTR void VKAPI_CALL d3d_hook_vkDestroyDevice(
       g_dh_last_writer_q = VK_NULL_HANDLE;
       g_dh_sync_val = 0;
    }
+   memset(g_vk_big_bufs, 0, sizeof(g_vk_big_bufs));
+   for (uint32_t k = 0; k < g_sh_vk_pend_cnt; k++) {
+      if (g_sh_vk_pend[k].rec)
+         __atomic_sub_fetch(&g_sh_vk_pend[k].rec->vk_pend_refs, 1U, __ATOMIC_RELEASE);
+   }
+   g_sh_vk_pend_cnt = 0;
+   __atomic_store_n(&g_sh_vk_pend_any, 0U, __ATOMIC_RELEASE);
    pthread_mutex_unlock(&g_dh_mtx);
    if (g_vk_destroy_dev) g_vk_destroy_dev(device, pAllocator);
 }
@@ -4883,8 +5434,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkAllocateMemory(
    VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory)
 {
-   if (pAllocateInfo && pAllocateInfo->memoryTypeIndex < 8U)
-      __atomic_fetch_add(&g_vk_mt_bytes[pAllocateInfo->memoryTypeIndex], pAllocateInfo->allocationSize, __ATOMIC_RELAXED);
+   uint32_t orig_mt = pAllocateInfo ? pAllocateInfo->memoryTypeIndex : UINT32_MAX;
+   uint64_t orig_sz = pAllocateInfo ? pAllocateInfo->allocationSize : 0ULL;
    if (g_vk_ext_host && g_vk_mp_valid && pAllocateInfo &&
        pAllocateInfo->memoryTypeIndex < g_vk_mp.memoryTypeCount) {
       VkMemoryPropertyFlags flags = g_vk_mp.memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags;
@@ -4947,12 +5498,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkAllocateMemory(
             mod.memoryTypeIndex = mt;
             VkResult vr = g_vk_alloc_mem(device, &mod, pAllocator, pMemory);
             if (vr == VK_SUCCESS && pMemory && *pMemory) {
+               if (orig_mt < 8U)
+                  __atomic_fetch_add(&g_vk_mt_bytes[orig_mt], orig_sz, __ATOMIC_RELAXED);
                struct d3d12_cma_mem_rec *r = malloc(sizeof(*r));
                if (r) {
                   r->handle = (uint64_t)*pMemory;
                   r->slab_idx = slab_idx;
+                  r->mt_idx = orig_mt;
                   r->sub_off = sub_off;
                   r->aligned_sz = aligned_sz;
+                  r->orig_sz = orig_sz;
+                  r->is_cma = true;
                   pthread_mutex_lock(&g_d3d_mem_mtx);
                   uint32_t bk = d3d_u64_bk(r->handle);
                   r->next = g_d3d_mem_tab[bk];
@@ -4968,7 +5524,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL d3d_hook_vkAllocateMemory(
          }
       }
    }
-   return g_vk_alloc_mem(device, pAllocateInfo, pAllocator, pMemory);
+   VkResult vr = g_vk_alloc_mem(device, pAllocateInfo, pAllocator, pMemory);
+   if (vr == VK_SUCCESS && pMemory && *pMemory) {
+      if (orig_mt < 8U)
+         __atomic_fetch_add(&g_vk_mt_bytes[orig_mt], orig_sz, __ATOMIC_RELAXED);
+      struct d3d12_cma_mem_rec *r = malloc(sizeof(*r));
+      if (r) {
+         r->handle = (uint64_t)*pMemory;
+         r->slab_idx = 0;
+         r->mt_idx = orig_mt;
+         r->sub_off = 0;
+         r->aligned_sz = 0;
+         r->orig_sz = orig_sz;
+         r->is_cma = false;
+         pthread_mutex_lock(&g_d3d_mem_mtx);
+         uint32_t bk = d3d_u64_bk(r->handle);
+         r->next = g_d3d_mem_tab[bk];
+         g_d3d_mem_tab[bk] = r;
+         pthread_mutex_unlock(&g_d3d_mem_mtx);
+      }
+   }
+   return vr;
 }
 
 static VKAPI_ATTR void VKAPI_CALL d3d_hook_vkFreeMemory(
@@ -4985,7 +5561,15 @@ static VKAPI_ATTR void VKAPI_CALL d3d_hook_vkFreeMemory(
       }
       pthread_mutex_unlock(&g_d3d_mem_mtx);
       if (found) {
-         nv_vkd_cma_free(found->slab_idx, found->sub_off, found->aligned_sz);
+         if (found->mt_idx < 8U) {
+            uint64_t cur = __atomic_load_n(&g_vk_mt_bytes[found->mt_idx], __ATOMIC_RELAXED);
+            if (cur >= found->orig_sz)
+               __atomic_fetch_sub(&g_vk_mt_bytes[found->mt_idx], found->orig_sz, __ATOMIC_RELAXED);
+            else
+               __atomic_store_n(&g_vk_mt_bytes[found->mt_idx], 0ULL, __ATOMIC_RELAXED);
+         }
+         if (found->is_cma)
+            nv_vkd_cma_free(found->slab_idx, found->sub_off, found->aligned_sz);
          free(found);
       }
    }
@@ -6324,7 +6908,7 @@ static inline void cl_exec_span(uint8_t *ring_data, uint32_t ring_mask,
 
 static void *cl_helper_main(void *arg) {
    struct cl_replay_helper *hp = (struct cl_replay_helper *)arg;
-   const uint64_t spin_ticks = d3d_cntfrq() / 100000ULL; /* 10 us @ 24 MHz */
+   const uint64_t spin_ticks = d3d_cntfrq() / 13333ULL; /* 75 us @ 24 MHz: keeps helpers warm across frame bursts! */
    for (;;) {
       uint32_t h = __atomic_load_n(&hp->head, __ATOMIC_RELAXED);
       uint32_t t = __atomic_load_n(&hp->tail, __ATOMIC_ACQUIRE);
@@ -6468,8 +7052,12 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
    struct win_span { uint32_t start_rp; uint32_t end_rp; uint8_t grp; };
    struct win_span spans[D3D12_CL_WIN_MAX_SPANS];
    uint32_t n_spans = 0;
-   uint32_t noncl_rps[D3D12_CL_WIN_MAX_NONCL];
-   uint32_t n_noncl = 0;
+   uint32_t pre_noncl_rps[D3D12_CL_WIN_MAX_NONCL];
+   uint32_t n_pre_noncl = 0;
+   uint32_t par_desc_rps[D3D12_CL_WIN_MAX_NONCL];
+   uint32_t n_par_desc = 0;
+   uint32_t qop_rps[128];
+   uint32_t n_qops = 0;
    uint64_t grp_alloc[D3D12_CL_WIN_MAX_GRPS];
    uint32_t grp_ops[D3D12_CL_WIN_MAX_GRPS];
    uint32_t n_grps = 0;
@@ -6509,7 +7097,7 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
       }
 
       uint8_t *pay = (uint8_t *)(rec + 1);
-      if (op >= D3D12_OP_CL_RESET && op <= D3D12_OP_CL_EXEC_IND_BATCH &&
+      if (op >= D3D12_OP_CL_RESET && op <= D3D12_OP_CL_COMP_DISPATCH_PACK &&
           op != D3D12_OP_CL_EXEC_BUNDLE && plen >= 8U) {
          uint64_t cl_h;
          memcpy(&cl_h, pay, 8U);
@@ -6609,7 +7197,11 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
          desc_write_mask = (1U << 2);
       } else if (op == D3D12_OP_CREATE_DSV) {
          desc_write_mask = (1U << 3);
-      } else if (op == D3D12_OP_CREATE_SRV || op == D3D12_OP_CREATE_UAV ||
+      } else if (op == D3D12_OP_DESC_STREAM && plen >= sizeof(struct d3d12_w_desc_stream_hdr)) {
+         desc_write_mask = ((const struct d3d12_w_desc_stream_hdr *)pay)->heap_mask & 0xFU;
+         if (desc_write_mask == 0U) desc_write_mask = (1U << 0);
+      } else if (op == D3D12_OP_CREATE_SRV || op == D3D12_OP_CREATE_SRV_BATCH ||
+                 op == D3D12_OP_CREATE_UAV ||
                  op == D3D12_OP_CREATE_CBV || op == D3D12_OP_CREATE_CBV_BATCH) {
          desc_write_mask = (1U << 0);
       } else if (op == D3D12_OP_CREATE_SAMPLER || op == D3D12_OP_CREATE_SAMPLER2) {
@@ -6627,25 +7219,70 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
       bool is_async_create = (op == D3D12_OP_CREATE_GFX_PSO_ASYNC ||
                               op == D3D12_OP_CREATE_COMP_PSO_ASYNC ||
                               op == D3D12_OP_CREATE_PSO_STREAM_ASYNC ||
-                              op == D3D12_OP_CREATE_COMMITTED_RES_ASYNC);
-      if (op == D3D12_OP_CREATE_PLACED_RES_ASYNC &&
-          plen >= sizeof(struct d3d12_w_create_placed_async_req) + sizeof(D3D12_RESOURCE_DESC1)) {
-         D3D12_RESOURCE_DIMENSION dim;
-         memcpy(&dim, pay + sizeof(struct d3d12_w_create_placed_async_req), sizeof(dim));
-         if (dim != D3D12_RESOURCE_DIMENSION_BUFFER)
-            is_async_create = true;
-      }
+                              op == D3D12_OP_CREATE_COMMITTED_RES_ASYNC ||
+                              op == D3D12_OP_CREATE_PLACED_RES_ASYNC);
 
-      if ((desc_write_mask != 0U && (seen_cpudesc_read_mask & desc_write_mask) == 0U) || is_async_create) {
-         if (n_noncl >= D3D12_CL_WIN_MAX_NONCL) break;
-         noncl_rps[n_noncl++] = cur;
+      if (is_async_create) {
+         if (n_pre_noncl >= D3D12_CL_WIN_MAX_NONCL) break;
+         pre_noncl_rps[n_pre_noncl++] = cur;
+         cur += rsz;
+         scanned++;
+         recs++;
+         continue;
+      }
+      if (desc_write_mask != 0U && (seen_cpudesc_read_mask & desc_write_mask) == 0U) {
+         if ((desc_write_mask & ~3U) == 0U) {
+            if (n_par_desc >= D3D12_CL_WIN_MAX_NONCL) break;
+            par_desc_rps[n_par_desc++] = cur;
+         } else {
+            if (n_pre_noncl >= D3D12_CL_WIN_MAX_NONCL) break;
+            pre_noncl_rps[n_pre_noncl++] = cur;
+         }
          cur += rsz;
          scanned++;
          recs++;
          continue;
       }
 
-      /* Barrier op (QUEUE_EXEC, QUEUE_SIGNAL, QUEUE_WAIT, ALLOC_RESET, RELEASE_OBJ, SC_PRESENT, etc.):
+      /* Scan across 1-CL ExecuteCommandLists + QueueSignal + QueueWait boundaries so multi-CL frames
+       * coalesce into one multi-allocator parallel window across cross-queue fence handoffs!
+       * Every executed CL is registered into seen_cls[] so any subsequent CL_RESET on it cleanly
+       * ends the window, and qop_rps[] replays in exact FIFO order right after parallel CLs join! */
+      if (op == D3D12_OP_QUEUE_EXEC && plen >= sizeof(struct d3d12_w_queue_exec_req) && n_qops < 128U) {
+         const struct d3d12_w_queue_exec_req *qe = (const struct d3d12_w_queue_exec_req *)pay;
+         if (qe->count <= 64U && sizeof(*qe) + (size_t)qe->count * 8U <= plen) {
+            const uint64_t *hs = (const uint64_t *)(pay + sizeof(*qe));
+            bool room_ok = true;
+            uint32_t tmp_n = n_seen_cls;
+            for (uint32_t k = 0; k < qe->count; k++) {
+               bool seen = false;
+               for (uint32_t m = 0; m < tmp_n; m++) {
+                  if (seen_cls[m] == hs[k]) { seen = true; break; }
+               }
+               if (!seen) {
+                  if (tmp_n >= D3D12_CL_WIN_MAX_GRPS) { room_ok = false; break; }
+                  seen_cls[tmp_n++] = hs[k];
+               }
+            }
+            if (room_ok) {
+               n_seen_cls = tmp_n;
+               qop_rps[n_qops++] = cur;
+               cur += rsz;
+               scanned++;
+               recs++;
+               continue;
+            }
+         }
+      } else if ((op == D3D12_OP_QUEUE_SIGNAL || op == D3D12_OP_QUEUE_WAIT) &&
+                 plen >= sizeof(struct d3d12_w_queue_fence_req) && n_qops < 128U) {
+         qop_rps[n_qops++] = cur;
+         cur += rsz;
+         scanned++;
+         recs++;
+         continue;
+      }
+
+      /* Barrier op (QUEUE_WAIT, ALLOC_RESET, RELEASE_OBJ, SC_PRESENT, etc.):
        * include it as the single trailing barrier of this window and stop scanning! */
       has_trailing_d3d_barrier = true;
       break;
@@ -6657,12 +7294,8 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
    }
    uint32_t offloadable_ops = total_cl_ops - max_grp_ops;
 
-   /* Phase 2A: Single-allocator or < 512 offloadable-op fast path (ZERO worker wakeups,
-    * ZERO Hypervisor.framework FUTEX_WAKE vGIC IPIs or Wine P-core preemption!).
-    * If chewing through a large single-CL chunk (>= 640 ops) and sibling Wine threads push
-    * new records into write_pos mid-chunk, break cleanly on a 256-record boundary so the next
-    * scan immediately discovers and fans out large sibling CLs across helpers! */
-   if (n_grps <= 1U || offloadable_ops < 1024U) {
+   /* Phase 2A: Single-allocator or < 128 offloadable-op fast path (ZERO worker wakeups). */
+   if (n_grps <= 1U || offloadable_ops < 128U) {
       uint32_t p = rp;
       uint32_t exec_scanned = 0U;
       uint64_t exec_recs = 0ULL;
@@ -6698,23 +7331,31 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
       return cur;
    }
 
-   /* Phase 2B: Heavy multi-allocator parallel burst (offloadable_ops >= 512)!
-    * Step 1: Execute all Pass-1 non-CL records (descriptors, async PSOs/textures) on slot 15 first. */
-   for (uint32_t i = 0; i < n_noncl; i++) {
-      struct cl_raw_ring_rec *rec = (struct cl_raw_ring_rec *)(ring_data + (noncl_rps[i] & ring_mask));
+   /* Phase 2B: Multi-allocator parallel burst!
+    * Step 1: Execute only pre-CL prerequisites (async PSOs/resources, RTV/DSV CPU descriptors) first. */
+   for (uint32_t i = 0; i < n_pre_noncl; i++) {
+      struct cl_raw_ring_rec *rec = (struct cl_raw_ring_rec *)(ring_data + (pre_noncl_rps[i] & ring_mask));
       d3d12_vkd_dispatch_ring(rec->opcode, (uint8_t *)(rec + 1), rec->payload_len);
    }
+   bool run_desc_pre = ((seen_cpudesc_read_mask & 3U) != 0U);
+   if (run_desc_pre) {
+      for (uint32_t i = 0; i < n_par_desc; i++) {
+         struct cl_raw_ring_rec *rec = (struct cl_raw_ring_rec *)(ring_data + (par_desc_rps[i] & ring_mask));
+         d3d12_vkd_dispatch_ring(rec->opcode, (uint8_t *)(rec + 1), rec->payload_len);
+      }
+   }
 
-   /* Step 2: Dynamic Greedy LPT Bin-Packing across only as many helper lanes as have >= 384 ops
-    * of work, folding tiny straggler lanes (< 256 ops) back onto lane 0 so we never fire a
-    * guest->host vGIC IPI VM-exit for < 80 us of work! */
-   uint32_t max_use_lanes = 1U + (offloadable_ops / 384U);
+   /* Step 2: Dynamic Greedy LPT Bin-Packing across helper lanes (>= 96 packed CL ops/lane),
+    * pre-seeding lane 0's load with slot15's concurrent DescStream budget! */
+   uint32_t s15_extra_load = run_desc_pre ? 0U : (n_par_desc * 3U);
+   uint32_t max_use_lanes = 1U + ((offloadable_ops + s15_extra_load) / 96U);
    if (max_use_lanes < 2U) max_use_lanes = 2U;
    if (max_use_lanes > g_cl_n_lanes) max_use_lanes = g_cl_n_lanes;
 
    uint8_t grp_to_lane[D3D12_CL_WIN_MAX_GRPS];
    bool    grp_assigned[D3D12_CL_WIN_MAX_GRPS] = { false };
    uint32_t lane_load[D3D12_CL_MAX_LANES] = { 0 };
+   lane_load[0] = s15_extra_load;
    for (uint32_t step = 0; step < n_grps; step++) {
       uint32_t best_g = UINT32_MAX, best_ops = 0U;
       for (uint32_t g = 0; g < n_grps; g++) {
@@ -6736,7 +7377,7 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
    }
    for (uint32_t g = 0; g < n_grps; g++) {
       uint8_t l = grp_to_lane[g];
-      if (l != 0U && lane_load[l] < 256U)
+      if (l != 0U && lane_load[l] < 64U)
          grp_to_lane[g] = 0U;
    }
 
@@ -6777,14 +7418,25 @@ uint32_t d3d12_vkd_slot15_drain_window(uint8_t *ring_data, uint32_t ring_mask,
       }
    }
 
-   /* Step 3: Execute lane 0's spans on slot 15 concurrently with helpers! */
+   /* Step 3: Execute CBV_SRV_UAV/SAMPLER DescStreams + lane 0's spans on slot 15 CONCURRENTLY with helpers! */
+   if (!run_desc_pre) {
+      for (uint32_t i = 0; i < n_par_desc; i++) {
+         struct cl_raw_ring_rec *rec = (struct cl_raw_ring_rec *)(ring_data + (par_desc_rps[i] & ring_mask));
+         d3d12_vkd_dispatch_ring(rec->opcode, (uint8_t *)(rec + 1), rec->payload_len);
+      }
+   }
    for (uint32_t s = 0; s < n_spans; s++) {
       if (grp_to_lane[spans[s].grp] == 0U)
          cl_exec_span(ring_data, ring_mask, spans[s].start_rp, spans[s].end_rp);
    }
 
-   /* Step 4: Join helpers before executing the trailing barrier op or advancing read_pos! */
+   /* Step 4: Join helpers, then replay queued QUEUE_EXEC/QUEUE_SIGNAL ops in exact FIFO order! */
    d3d12_vkd_cl_pool_join_all();
+
+   for (uint32_t i = 0; i < n_qops; i++) {
+      struct cl_raw_ring_rec *qrec = (struct cl_raw_ring_rec *)(ring_data + (qop_rps[i] & ring_mask));
+      d3d12_vkd_dispatch_ring(qrec->opcode, (uint8_t *)(qrec + 1), qrec->payload_len);
+   }
 
    if (has_trailing_d3d_barrier) {
       struct cl_raw_ring_rec *brec = (struct cl_raw_ring_rec *)(ring_data + (cur & ring_mask));
@@ -7250,9 +7902,10 @@ void d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen) {
       uint32_t n_vbs = (uint32_t)__builtin_popcount((unsigned)vbm);
       uint16_t act = fl & D3D12_GFX_PACK_ACT_MASK;
       size_t need = sizeof(*gh);
-      if (fl & D3D12_GFX_PACK_HAS_RS)   need += 8U;
-      if (fl & D3D12_GFX_PACK_HAS_PSO)  need += 8U;
-      if (fl & D3D12_GFX_PACK_HAS_TOPO) need += 8U;
+      if (fl & D3D12_GFX_PACK_HAS_RS)      need += 8U;
+      if (fl & D3D12_GFX_PACK_HAS_PSO)     need += 8U;
+      if (fl & D3D12_GFX_PACK_HAS_TOPO)    need += 8U;
+      if (fl & D3D12_GFX_PACK_HAS_STENCIL) need += 8U;
       need += (size_t)nr * sizeof(struct d3d12_w_root_batch_item);
       need += (size_t)n_vbs * sizeof(D3D12_VERTEX_BUFFER_VIEW);
       if (fl & D3D12_GFX_PACK_HAS_IB)   need += sizeof(struct d3d12_w_gfx_pack_ib);
@@ -7277,6 +7930,10 @@ void d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen) {
       if (fl & D3D12_GFX_PACK_HAS_TOPO) {
          uint32_t topo; memcpy(&topo, cur, 4U); cur += 8U;
          ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl, (D3D12_PRIMITIVE_TOPOLOGY)topo);
+      }
+      if (fl & D3D12_GFX_PACK_HAS_STENCIL) {
+         uint32_t sref; memcpy(&sref, cur, 4U); cur += 8U;
+         ID3D12GraphicsCommandList10_OMSetStencilRef((ID3D12GraphicsCommandList10 *)(uintptr_t)cl_h, sref);
       }
       if (nr > 0) {
          const struct d3d12_w_root_batch_item *items = (const struct d3d12_w_root_batch_item *)cur;
@@ -7391,6 +8048,110 @@ void d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen) {
          ID3D12GraphicsCommandList_DrawInstanced(
             cl, di->vtx_cnt, di->inst_cnt, di->start_vtx, di->start_inst);
       } else if (act == D3D12_GFX_PACK_ACT_EXEC_IND) {
+         const struct d3d12_w_gfx_pack_exec_ind *ei = (const struct d3d12_w_gfx_pack_exec_ind *)cur;
+         if (prof) {
+            __atomic_fetch_add(&g_gart_ind_total, 1, __ATOMIC_RELAXED);
+            if ((ei->arg_buf && up_track_hit_res(ei->arg_buf, false, ei->arg_off, 64ULL)) ||
+                (ei->cnt_buf && up_track_hit_res(ei->cnt_buf, false, ei->cnt_off, 4ULL)))
+               __atomic_fetch_add(&g_gart_ind, 1, __ATOMIC_RELAXED);
+         }
+         ts_cl_bump(cl_h, 1);
+         ID3D12GraphicsCommandList10_ExecuteIndirect(
+            (ID3D12GraphicsCommandList10 *)(uintptr_t)cl_h,
+            (ID3D12CommandSignature *)(uintptr_t)ei->cmd_sig, ei->max_cmd_count,
+            res_ptr(ei->arg_buf), ei->arg_off,
+            res_ptr(ei->cnt_buf), ei->cnt_off);
+      }
+      return;
+   }
+   case D3D12_OP_CL_COMP_DISPATCH_PACK: {
+      if (plen < sizeof(struct d3d12_w_cl_comp_pack_hdr)) return;
+      const struct d3d12_w_cl_comp_pack_hdr *ch = (const struct d3d12_w_cl_comp_pack_hdr *)pay;
+      uint16_t fl = ch->flags;
+      uint32_t nr = ch->n_roots;
+      uint16_t act = fl & D3D12_COMP_PACK_ACT_MASK;
+      size_t need = sizeof(*ch);
+      if (fl & D3D12_COMP_PACK_HAS_RS)  need += 8U;
+      if (fl & D3D12_COMP_PACK_HAS_PSO) need += 8U;
+      need += (size_t)nr * sizeof(struct d3d12_w_root_batch_item);
+      if (act == D3D12_COMP_PACK_ACT_DISPATCH)      need += sizeof(struct d3d12_w_comp_pack_dispatch);
+      else if (act == D3D12_COMP_PACK_ACT_EXEC_IND) need += sizeof(struct d3d12_w_gfx_pack_exec_ind);
+      if (nr > D3D12_ROOT_BATCH_MAX || need > plen) return;
+
+      uint64_t cl_h = ch->cl;
+      ID3D12GraphicsCommandList *cl = (ID3D12GraphicsCommandList *)(uintptr_t)cl_h;
+      const uint8_t *cur = pay + sizeof(*ch);
+      bool prof = __builtin_expect(d3d12_prof_enabled(), 0);
+
+      if (fl & D3D12_COMP_PACK_HAS_RS) {
+         uint64_t rs_h; memcpy(&rs_h, cur, 8U); cur += 8U;
+         ID3D12GraphicsCommandList_SetComputeRootSignature(cl, (ID3D12RootSignature *)(uintptr_t)rs_h);
+      }
+      if (fl & D3D12_COMP_PACK_HAS_PSO) {
+         uint64_t pso_h; memcpy(&pso_h, cur, 8U); cur += 8U;
+         ID3D12GraphicsCommandList_SetPipelineState(cl, pso_ptr(pso_h));
+      }
+      if (nr > 0) {
+         const struct d3d12_w_root_batch_item *items = (const struct d3d12_w_root_batch_item *)cur;
+         cur += (size_t)nr * sizeof(*items);
+         for (uint32_t i = 0; i < nr; i++) {
+            const struct d3d12_w_root_batch_item *it = &items[i];
+            switch (it->kind) {
+            case D3D12_ROOT_KIND_CBV: {
+               if (prof) __atomic_fetch_add(&g_gart_cbv_total, 1, __ATOMIC_RELAXED);
+               uint64_t va = sh_rewrite_cbv(cl_h, it->val);
+               ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(cl, it->root_idx, va);
+               break;
+            }
+            case D3D12_ROOT_KIND_TABLE: {
+               D3D12_GPU_DESCRIPTOR_HANDLE h = { .ptr = it->val };
+               ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl, it->root_idx, h);
+               break;
+            }
+            case D3D12_ROOT_KIND_SRV: {
+               if (prof && it->val) {
+                  __atomic_fetch_add(&g_gart_srv_total, 1, __ATOMIC_RELAXED);
+                  if (up_track_hit_va(it->val, 256ULL)) __atomic_fetch_add(&g_gart_srv, 1, __ATOMIC_RELAXED);
+               }
+               ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(cl, it->root_idx, it->val);
+               break;
+            }
+            case D3D12_ROOT_KIND_UAV:
+               ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(cl, it->root_idx, it->val);
+               break;
+            case D3D12_ROOT_KIND_32C:
+            case D3D12_ROOT_KIND_32C2: {
+               uint32_t cbuf[64];
+               uint32_t start_off = it->_pad;
+               uint32_t n_u32 = 0;
+               uint32_t ridx_c = it->root_idx;
+               for (uint32_t k = i; k < nr; k++) {
+                  const struct d3d12_w_root_batch_item *ck = &items[k];
+                  if ((ck->kind != D3D12_ROOT_KIND_32C && ck->kind != D3D12_ROOT_KIND_32C2) ||
+                      ck->root_idx != ridx_c || (uint32_t)ck->_pad != start_off + n_u32 ||
+                      n_u32 + 2U > 64U)
+                     break;
+                  cbuf[n_u32++] = (uint32_t)ck->val;
+                  if (ck->kind == D3D12_ROOT_KIND_32C2)
+                     cbuf[n_u32++] = (uint32_t)(ck->val >> 32);
+                  i = k;
+               }
+               if (n_u32 == 1U)
+                  ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(cl, ridx_c, cbuf[0], start_off);
+               else if (n_u32 > 1U)
+                  ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(cl, ridx_c, n_u32, cbuf, start_off);
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+      if (act == D3D12_COMP_PACK_ACT_DISPATCH) {
+         const struct d3d12_w_comp_pack_dispatch *dp = (const struct d3d12_w_comp_pack_dispatch *)cur;
+         ts_cl_bump(cl_h, 2);
+         ID3D12GraphicsCommandList_Dispatch(cl, dp->x, dp->y, dp->z);
+      } else if (act == D3D12_COMP_PACK_ACT_EXEC_IND) {
          const struct d3d12_w_gfx_pack_exec_ind *ei = (const struct d3d12_w_gfx_pack_exec_ind *)cur;
          if (prof) {
             __atomic_fetch_add(&g_gart_ind_total, 1, __ATOMIC_RELAXED);
@@ -8005,18 +8766,200 @@ void d3d12_vkd_dispatch_ring(uint32_t op, uint8_t *pay, uint32_t plen) {
       if (plen < sizeof(struct d3d12_w_create_srv_req)) return;
       const struct d3d12_w_create_srv_req *a = (const struct d3d12_w_create_srv_req *)pay;
       ID3D12Resource *real_res = res_ptr(a->res_handle);
-      if (__builtin_expect(d3d12_prof_enabled(), 0) && real_res) {
-         __atomic_fetch_add(&g_gart_csrv_total, 1, __ATOMIC_RELAXED);
-         if (up_track_hit_res((uint64_t)(uintptr_t)real_res, false, 0, 256ULL))
-            __atomic_fetch_add(&g_gart_csrv, 1, __ATOMIC_RELAXED);
-      }
-      D3D12_CPU_DESCRIPTOR_HANDLE h = { .ptr = a->cpu_dest };
       D3D12_SHADER_RESOURCE_VIEW_DESC d;
       if (a->has_desc) memcpy(&d, a->desc_bytes, sizeof(d));
+      if (__builtin_expect(d3d12_prof_enabled(), 0) && real_res) {
+         __atomic_fetch_add(&g_gart_csrv_total, 1, __ATOMIC_RELAXED);
+         uint64_t tr_off = 0, tr_sz = 256ULL;
+         if (a->has_desc) sh_srv_buffer_byte_range(&d, D3D12_SH_MAX_BYTES, &tr_off, &tr_sz);
+         if (up_track_hit_res((uint64_t)(uintptr_t)real_res, false, tr_off, tr_sz))
+            __atomic_fetch_add(&g_gart_csrv, 1, __ATOMIC_RELAXED);
+      }
+      ID3D12Resource *srv_res = (a->has_desc && real_res) ? sh_rewrite_csrv_res(real_res, &d) : real_res;
+      D3D12_CPU_DESCRIPTOR_HANDLE h = { .ptr = a->cpu_dest };
       ID3D12Device10_CreateShaderResourceView((ID3D12Device10 *)(uintptr_t)a->dev_handle,
-                                              real_res,
+                                              srv_res,
                                               a->has_desc ? &d : NULL, h);
       dh_mark_dirty(a->cpu_dest, g_dh_inc[0]);
+      return;
+   }
+   case D3D12_OP_CREATE_SRV_BATCH: {
+      if (plen < sizeof(struct d3d12_w_create_srv_batch)) return;
+      const struct d3d12_w_create_srv_batch *b = (const struct d3d12_w_create_srv_batch *)pay;
+      if (b->count == 0 || b->count > D3D12_DESC_BATCH_MAX) return;
+      if (sizeof(*b) + (size_t)b->count * sizeof(struct d3d12_w_create_srv_item) > plen) return;
+      const struct d3d12_w_create_srv_item *it = (const struct d3d12_w_create_srv_item *)(pay + sizeof(*b));
+      ID3D12Device10 *dev = (ID3D12Device10 *)(uintptr_t)b->dev_handle;
+      uint64_t inc = (uint64_t)g_dh_inc[0];
+      uint64_t run_s = 0, run_e = 0;
+      uint64_t crun_s = 0, crun_e = 0;
+      bool prof = __builtin_expect(d3d12_prof_enabled(), 0);
+      for (uint32_t i = 0; i < b->count; i++) {
+         ID3D12Resource *real_res = res_ptr(it[i].res_handle);
+         D3D12_SHADER_RESOURCE_VIEW_DESC d;
+         if (it[i].has_desc) memcpy(&d, it[i].desc_bytes, sizeof(d));
+         if (prof && real_res) {
+            __atomic_fetch_add(&g_gart_csrv_total, 1, __ATOMIC_RELAXED);
+            uint64_t tr_off = 0, tr_sz = 256ULL;
+            if (it[i].has_desc) sh_srv_buffer_byte_range(&d, D3D12_SH_MAX_BYTES, &tr_off, &tr_sz);
+            if (up_track_hit_res((uint64_t)(uintptr_t)real_res, false, tr_off, tr_sz))
+               __atomic_fetch_add(&g_gart_csrv, 1, __ATOMIC_RELAXED);
+         }
+         ID3D12Resource *srv_res = (it[i].has_desc && real_res) ? sh_rewrite_csrv_res(real_res, &d) : real_res;
+         D3D12_CPU_DESCRIPTOR_HANDLE h = { .ptr = it[i].cpu_dest };
+         ID3D12Device10_CreateShaderResourceView(dev, srv_res, it[i].has_desc ? &d : NULL, h);
+         if (it[i].cpu_dest) {
+            if (run_e && it[i].cpu_dest == run_e) {
+               run_e += inc;
+            } else {
+               if (run_e > run_s) dh_mark_dirty(run_s, run_e - run_s);
+               run_s = it[i].cpu_dest;
+               run_e = run_s + inc;
+            }
+         }
+         if (it[i].copy_dst) {
+            D3D12_CPU_DESCRIPTOR_HANDLE cd = { .ptr = it[i].copy_dst };
+            ID3D12Device14_CopyDescriptorsSimple((ID3D12Device14 *)dev, 1U, cd, h,
+                                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (crun_e && it[i].copy_dst == crun_e) {
+               crun_e += inc;
+            } else {
+               if (crun_e > crun_s) dh_mark_dirty(crun_s, crun_e - crun_s);
+               crun_s = it[i].copy_dst;
+               crun_e = crun_s + inc;
+            }
+         }
+      }
+      if (run_e > run_s) dh_mark_dirty(run_s, run_e - run_s);
+      if (crun_e > crun_s) dh_mark_dirty(crun_s, crun_e - crun_s);
+      return;
+   }
+   case D3D12_OP_DESC_STREAM: {
+      if (plen < sizeof(struct d3d12_w_desc_stream_hdr)) return;
+      const struct d3d12_w_desc_stream_hdr *sh = (const struct d3d12_w_desc_stream_hdr *)pay;
+      if (sh->count == 0 || sh->count > D3D12_DESC_STREAM_MAX_OPS) return;
+      ID3D12Device10 *dev = (ID3D12Device10 *)(uintptr_t)sh->dev_handle;
+      ID3D12Device14 *dev14 = (ID3D12Device14 *)(uintptr_t)sh->dev_handle;
+      const uint8_t *cur = pay + sizeof(*sh);
+      const uint8_t *end = pay + plen;
+      uint64_t inc0 = (uint64_t)g_dh_inc[0];
+      uint64_t run0_s = 0, run0_e = 0;
+      uint64_t crun0_s = 0, crun0_e = 0;
+      uint64_t run1_s = 0, run1_e = 0;
+      bool prof = __builtin_expect(d3d12_prof_enabled(), 0);
+
+      #define MARK_H0(addr, len_b) do { \
+         uint64_t _a = (addr), _l = (len_b); \
+         if (_a && _l) { \
+            if (run0_e && _a == run0_e) run0_e += _l; \
+            else { if (run0_e > run0_s) dh_mark_dirty(run0_s, run0_e - run0_s); run0_s = _a; run0_e = _a + _l; } \
+         } \
+      } while (0)
+      #define MARK_CH0(addr, len_b) do { \
+         uint64_t _a = (addr), _l = (len_b); \
+         if (_a && _l) { \
+            if (crun0_e && _a == crun0_e) crun0_e += _l; \
+            else { if (crun0_e > crun0_s) dh_mark_dirty(crun0_s, crun0_e - crun0_s); crun0_s = _a; crun0_e = _a + _l; } \
+         } \
+      } while (0)
+
+      for (uint32_t i = 0; i < sh->count && cur < end; i++) {
+         uint8_t kind = cur[0];
+         if (kind == D3D12_DESC_SUB_CBV) {
+            if ((size_t)(end - cur) < sizeof(struct d3d12_w_desc_sub_cbv)) break;
+            const struct d3d12_w_desc_sub_cbv *c = (const struct d3d12_w_desc_sub_cbv *)cur;
+            cur += sizeof(*c);
+            uint64_t loc = c->buf_location;
+            if (c->has_desc && loc) {
+               if (prof) {
+                  __atomic_fetch_add(&g_gart_ccbv_total, 1, __ATOMIC_RELAXED);
+                  if (up_track_hit_va(loc, c->size_in_bytes))
+                     __atomic_fetch_add(&g_gart_ccbv, 1, __ATOMIC_RELAXED);
+               }
+               loc = sh_rewrite_ccbv(loc, c->size_in_bytes);
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE h = { .ptr = c->cpu_dest };
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d = { loc, c->size_in_bytes };
+            ID3D12Device10_CreateConstantBufferView(dev, c->has_desc ? &d : NULL, h);
+            MARK_H0(c->cpu_dest, inc0);
+            if (c->copy_dst) {
+               D3D12_CPU_DESCRIPTOR_HANDLE cd = { .ptr = c->copy_dst };
+               ID3D12Device14_CopyDescriptorsSimple(dev14, 1U, cd, h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+               MARK_CH0(c->copy_dst, inc0);
+            }
+         } else if (kind == D3D12_DESC_SUB_SRV) {
+            if ((size_t)(end - cur) < sizeof(struct d3d12_w_desc_sub_srv)) break;
+            const struct d3d12_w_desc_sub_srv *s = (const struct d3d12_w_desc_sub_srv *)cur;
+            cur += sizeof(*s);
+            D3D12_SHADER_RESOURCE_VIEW_DESC d;
+            if (s->has_desc) {
+               if ((size_t)(end - cur) < 48U) break;
+               memcpy(&d, cur, sizeof(d));
+               cur += 48U;
+            }
+            ID3D12Resource *real_res = res_ptr(s->res_handle);
+            if (prof && real_res) {
+               __atomic_fetch_add(&g_gart_csrv_total, 1, __ATOMIC_RELAXED);
+               uint64_t tr_off = 0, tr_sz = 256ULL;
+               if (s->has_desc) sh_srv_buffer_byte_range(&d, D3D12_SH_MAX_BYTES, &tr_off, &tr_sz);
+               if (up_track_hit_res((uint64_t)(uintptr_t)real_res, false, tr_off, tr_sz))
+                  __atomic_fetch_add(&g_gart_csrv, 1, __ATOMIC_RELAXED);
+            }
+            ID3D12Resource *srv_res = (s->has_desc && real_res) ? sh_rewrite_csrv_res(real_res, &d) : real_res;
+            D3D12_CPU_DESCRIPTOR_HANDLE h = { .ptr = s->cpu_dest };
+            ID3D12Device10_CreateShaderResourceView(dev, srv_res, s->has_desc ? &d : NULL, h);
+            MARK_H0(s->cpu_dest, inc0);
+            if (s->copy_dst) {
+               D3D12_CPU_DESCRIPTOR_HANDLE cd = { .ptr = s->copy_dst };
+               ID3D12Device14_CopyDescriptorsSimple(dev14, 1U, cd, h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+               MARK_CH0(s->copy_dst, inc0);
+            }
+         } else if (kind == D3D12_DESC_SUB_UAV) {
+            if ((size_t)(end - cur) < sizeof(struct d3d12_w_desc_sub_uav)) break;
+            const struct d3d12_w_desc_sub_uav *u = (const struct d3d12_w_desc_sub_uav *)cur;
+            cur += sizeof(*u);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC d;
+            if (u->has_desc) {
+               if ((size_t)(end - cur) < 48U) break;
+               memcpy(&d, cur, sizeof(d));
+               cur += 48U;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE h = { .ptr = u->cpu_dest };
+            ID3D12Device10_CreateUnorderedAccessView(dev, res_ptr(u->res_handle), res_ptr(u->counter_handle),
+                                                     u->has_desc ? &d : NULL, h);
+            MARK_H0(u->cpu_dest, inc0);
+            if (u->copy_dst) {
+               D3D12_CPU_DESCRIPTOR_HANDLE cd = { .ptr = u->copy_dst };
+               ID3D12Device14_CopyDescriptorsSimple(dev14, 1U, cd, h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+               MARK_CH0(u->copy_dst, inc0);
+            }
+         } else if (kind == D3D12_DESC_SUB_COPY_SPAN) {
+            if ((size_t)(end - cur) < sizeof(struct d3d12_w_desc_sub_copy_span)) break;
+            const struct d3d12_w_desc_sub_copy_span *sp = (const struct d3d12_w_desc_sub_copy_span *)cur;
+            cur += sizeof(*sp);
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = { .ptr = sp->dst_start };
+            D3D12_CPU_DESCRIPTOR_HANDLE src = { .ptr = sp->src_start };
+            ID3D12Device14_CopyDescriptorsSimple(dev14, sp->num_descs, dst, src,
+                                                 (D3D12_DESCRIPTOR_HEAP_TYPE)sp->heap_type);
+            if (sp->heap_type == 0U && sp->num_descs) {
+               MARK_CH0(sp->dst_start, (uint64_t)sp->num_descs * inc0);
+            } else if (sp->heap_type == 1U && sp->num_descs) {
+               uint64_t len1 = (uint64_t)sp->num_descs * (uint64_t)g_dh_inc[1];
+               if (run1_e && sp->dst_start == run1_e) run1_e += len1;
+               else {
+                  if (run1_e > run1_s) dh_mark_dirty(run1_s, run1_e - run1_s);
+                  run1_s = sp->dst_start; run1_e = sp->dst_start + len1;
+               }
+            }
+         } else {
+            break;
+         }
+      }
+      #undef MARK_H0
+      #undef MARK_CH0
+      if (run0_e > run0_s) dh_mark_dirty(run0_s, run0_e - run0_s);
+      if (crun0_e > crun0_s) dh_mark_dirty(crun0_s, crun0_e - crun0_s);
+      if (run1_e > run1_s) dh_mark_dirty(run1_s, run1_e - run1_s);
       return;
    }
    case D3D12_OP_CREATE_UAV: {
@@ -9631,8 +10574,10 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       uint64_t pl_h = rbuf_u64(&r), pso_h = rbuf_u64(&r);
       const WCHAR *name = rbuf_wstr(&r, &ar);
       if (r.err) { arena_free(&ar); return -EINVAL; }
+      ID3D12PipelineState *pso = pso_ptr(pso_h);
+      if (!pl_h || !pso) { arena_free(&ar); *out_hr = (int64_t)E_INVALIDARG; return 0; }
       *out_hr = (int64_t)ID3D12PipelineLibrary1_StorePipeline(
-         (ID3D12PipelineLibrary1 *)(uintptr_t)pl_h, name, pso_ptr(pso_h));
+         (ID3D12PipelineLibrary1 *)(uintptr_t)pl_h, name, pso);
       arena_free(&ar);
       return 0;
    }
@@ -9980,6 +10925,8 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
           op == D3D12_OP_COPY_DESC_BATCH ||
           op == D3D12_OP_COPY_DESC_MULTI ||
           op == D3D12_OP_CREATE_CBV_BATCH ||
+          op == D3D12_OP_CREATE_SRV_BATCH ||
+          op == D3D12_OP_DESC_STREAM ||
           op == D3D12_OP_ALLOC_RESET ||
           op == D3D12_OP_QUEUE_EXEC ||
           op == D3D12_OP_QUEUE_SIGNAL ||

@@ -166,9 +166,10 @@ static void on_crash_sig(int sig, siginfo_t *si, void *uctx) {
  * mapped into guest VA via nvbridge.ko vm_insert_page() (GUP-capable!), and
  * imported into NVIDIA 620.85.02 via VK_EXT_external_memory_host.
  * ============================================================================ */
-#define CMA_ALIGN           16384ULL
-#define CMA_DEFAULT_SLAB_SZ (32ULL << 20)
-#define CMA_MAX_RANGES      2048
+#define CMA_ALIGN            16384ULL
+#define CMA_DEFAULT_SLAB_SZ  (32ULL << 20)
+#define CMA_MAX_RANGES       4096
+#define CMA_WARM_EMPTY_SLABS 2U
 
 struct cma_free_range {
    uint64_t off;
@@ -302,24 +303,43 @@ static void cma_subfree(uint32_t slab_idx, uint64_t sub_off, uint64_t sz) {
    }
    if (s->alloc_count > 0) s->alloc_count--;
 
-   /* Free empty oversized slabs (> 32 MiB) back to CMA immediately so transient
-    * huge upload heaps don't permanently hoard CMA; keep standard 32 MiB slabs warm. */
-   if (s->alloc_count == 0 && s->size > CMA_DEFAULT_SLAB_SZ) {
-      uint64_t fsz = s->size;
-      uint32_t sid = s->nb_slab_id;
-      void *va = s->va;
-      s->active = false;
-      s->va = NULL;
-      s->size = 0;
-      s->free_cnt = 0;
-      if (va) munmap(va, (size_t)fsz);
-      struct nvbridge_slab_req req;
-      memset(&req, 0, sizeof(req));
-      req.slab_id = sid;
-      ioctl(g_nb_fd, NVBRIDGE_IOC_FREE_SLAB, &req);
-      __atomic_fetch_sub(&g_stat_cma_mb, fsz >> 20, __ATOMIC_RELAXED);
-      fprintf(stderr, "[nvidia-vkd] CMA oversized slab #%u freed (%llu MiB returned to CMA)\n",
-              slab_idx, (unsigned long long)(fsz >> 20));
+   if (s->alloc_count == 0) {
+      /* Guarantee zero leak / fragmentation residue whenever a slab drains completely */
+      s->free_cnt = 1;
+      s->free_list[0].off = 0;
+      s->free_list[0].len = s->size;
+
+      /* Free empty oversized slabs (> 32 MiB) immediately, and keep at most CMA_WARM_EMPTY_SLABS
+       * (2 x 32 MiB = 64 MiB) warm idle slabs so transient GART bursts return CMA pages cleanly. */
+      bool should_free = (s->size > CMA_DEFAULT_SLAB_SZ);
+      if (!should_free) {
+         uint32_t other_warm_empty = 0;
+         for (uint32_t i = 0; i < NVBRIDGE_MAX_SLABS; i++) {
+            if (i != slab_idx && g_cma_slabs[i].active &&
+                g_cma_slabs[i].alloc_count == 0 &&
+                g_cma_slabs[i].size <= CMA_DEFAULT_SLAB_SZ)
+               other_warm_empty++;
+         }
+         if (other_warm_empty >= CMA_WARM_EMPTY_SLABS)
+            should_free = true;
+      }
+      if (should_free) {
+         uint64_t fsz = s->size;
+         uint32_t sid = s->nb_slab_id;
+         void *va = s->va;
+         s->active = false;
+         s->va = NULL;
+         s->size = 0;
+         s->free_cnt = 0;
+         if (va) munmap(va, (size_t)fsz);
+         struct nvbridge_slab_req req;
+         memset(&req, 0, sizeof(req));
+         req.slab_id = sid;
+         ioctl(g_nb_fd, NVBRIDGE_IOC_FREE_SLAB, &req);
+         __atomic_fetch_sub(&g_stat_cma_mb, fsz >> 20, __ATOMIC_RELAXED);
+         fprintf(stderr, "[nvidia-vkd] CMA slab #%u freed (%llu MiB returned to CMA)\n",
+                 slab_idx, (unsigned long long)(fsz >> 20));
+      }
    }
    pthread_mutex_unlock(&g_cma_mtx);
 }
@@ -510,7 +530,7 @@ struct vkd_client {
    pthread_mutex_t       lock;
 };
 
-#define VKD_MAX_SESSIONS 64
+#define VKD_MAX_SESSIONS 512
 static pthread_mutex_t    g_sess_mtx = PTHREAD_MUTEX_INITIALIZER;
 static struct vkd_client *g_sessions[VKD_MAX_SESSIONS];
 
