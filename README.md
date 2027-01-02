@@ -1,6 +1,6 @@
 # nvidia-linux-icd
 
-> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete hardware, macOS/Recovery OS, and gaming setup guide, or install **[`NVGPU-macOS-1.2.6-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
+> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete hardware, macOS/Recovery OS, and gaming setup guide, or install **[`NVGPU-macOS-1.2.7-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
 
 Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), kernel bridge (`nvbridge.ko`), and guest Vulkan/D3D12 daemon (`nvidia-vkd` + `d3d12_vkd.c`) that runs the **official NVIDIA ARM64 Linux 620.85.02 Vulkan ICD** and **native ARM64 Linux VKD3D-Proton 3.2** directly against an external **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, 12 GB GDDR7)** passed through from Apple Silicon macOS via [`NVGPUDirect.kext`](https://github.com/roman01la/nvgpu-apple-kext).
 
@@ -53,7 +53,7 @@ flowchart TB
 - **2:1 `YCoCg-422` GPU Compute WSI Readback:** Packs swapchain frames on an async compute queue into 2:1 `YCoCg-422` (`~3.83 MB/frame` at `1728×1117`, cutting USB4 PCIe TX bandwidth in half) for sub-0.2 ms Metal presentation on the host Mac display.
 - **Full Blackwell Vulkan Extension Coverage (75 Device Extensions):** Exposes `VK_EXT_descriptor_heap`, `VK_EXT_device_generated_commands`, `VK_KHR_device_address_commands`, `VK_KHR_maintenance11`, `VK_EXT/NV_ray_tracing_invocation_reorder` (SER), `VK_KHR_opacity_micromap` (OMM), `VK_NV_ray_tracing_linear_swept_spheres`, `VK_NV_memory_decompression`, `VK_KHR_cooperative_matrix`, and `VK_NVX_binary_import` (powering DLSS 4 Super Resolution and 2×–4× Multi-Frame Generation).
 - **Dirty-Aware Persistent Shader & Pipeline Cache (`vm/nv_vm_daemon.c`, `vm/nvidia_vkd.c`):** Persists both NVIDIA's `GLCache` and `vkd3d-proton`'s SPIR-V pipeline cache in `~/.cache/nvidia-linux-icd/glcache.pack` using `23 MiB` streaming chunks (~680 ms restore for 1.2 GiB) and an order-independent `(count, size, mtime)` fingerprint that skips re-packing on clean exit when unchanged.
-- **1:1 DART CMA Allocator (`linux-guest/nvbridge/`):** Custom guest kernel module providing contiguous `DMA32/CMA` slabs imported via `VK_EXT_external_memory_host` for zero-copy `ID3D12Resource::Map` uploads and readbacks.
+- **1:1 DART CMA + Zero-Copy `ZONE_DMA32` Page-Stitched Allocator (`linux-guest/nvbridge/`, `vm/d3d12_vkd.c`):** Custom guest kernel module providing contiguous `DMA32/CMA` slabs imported via `VK_EXT_external_memory_host`, paired with `/proc/self/pagemap` → `g_ram_fd` 4 KB `MAP_FIXED` extent stitching so non-CMA `nvidia.ko` `ZONE_DMA32` allocations also map zero-copy into Wine (`ID3D12Resource::Map`) across the full `2016 MiB` 1:1 DART pool.
 
 ---
 
