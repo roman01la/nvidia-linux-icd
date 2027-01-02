@@ -240,8 +240,9 @@ static inline ID3D12Resource *res_ptr(uint64_t h) {
    return (ID3D12Resource *)(uintptr_t)h;
 }
 
-/* Async-created PSO table + 4-worker background compiler pool (eliminates 20ms+ CreateGfxPSO stalls!) */
-#define D3D12_PSO_WORKERS 4U
+/* Async-created PSO table + dynamic multi-core background compiler pool (up to 12 workers, default 8 on 10-vCPU VM) */
+#define D3D12_PSO_MIN_WORKERS 4U
+#define D3D12_PSO_MAX_WORKERS 12U
 struct d3d12_async_pso_slot {
    ID3D12PipelineState *pso;
    uint8_t              state; /* 0=EMPTY, 1=PENDING, 2=READY */
@@ -263,7 +264,7 @@ static struct d3d12_pso_job       *g_pso_q_head = NULL;
 static struct d3d12_pso_job       *g_pso_q_tail = NULL;
 static bool                        g_pso_pool_ok = false;
 
-static ID3D12PipelineState *pso_compile_job_body(uint32_t op, const uint8_t *body, uint32_t blen) {
+static ID3D12PipelineState *pso_compile_job_body(uint32_t op, const uint8_t *body, uint32_t blen, bool reset_tls_ext) {
    if (blen < 16U) return NULL;
    uint32_t nv_slot, nv_space;
    uint64_t dev_h;
@@ -315,7 +316,37 @@ static ID3D12PipelineState *pso_compile_job_body(uint32_t op, const uint8_t *bod
       }
       arena_free(&ar);
    }
+   if (__builtin_expect(reset_tls_ext && t_pso_nv_slot != 0xFFFFFFFFU, 0)) {
+      ID3D12DeviceExt5 *ext = NULL;
+      if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)(uintptr_t)dev_h, &IID_ID3D12DeviceExt5, (void **)&ext)) && ext) {
+         ID3D12DeviceExt5_SetNvShaderExtnSlotSpace(ext, 0xFFFFFFFFU, 0U, TRUE);
+         ID3D12DeviceExt5_Release(ext);
+      }
+      t_pso_nv_slot = 0xFFFFFFFFU;
+      t_pso_nv_space = 0U;
+   }
    return pso;
+}
+
+static void pso_finish_popped_job(struct d3d12_pso_job *jb, bool reset_tls_ext) {
+   ID3D12PipelineState *pso = pso_compile_job_body(jb->op, jb->body, jb->blen, reset_tls_ext);
+   uint32_t slot = jb->slot;
+   free(jb);
+
+   ID3D12PipelineState *to_rel = NULL;
+   pthread_mutex_lock(&g_pso_mtx);
+   if (g_async_pso[slot].release_on_done) {
+      to_rel = pso;
+      g_async_pso[slot].pso = NULL;
+      g_async_pso[slot].release_on_done = false;
+      __atomic_store_n(&g_async_pso[slot].state, 0U, __ATOMIC_RELEASE);
+   } else {
+      g_async_pso[slot].pso = pso;
+      __atomic_store_n(&g_async_pso[slot].state, 2U, __ATOMIC_RELEASE);
+   }
+   pthread_cond_broadcast(&g_pso_done_cv);
+   pthread_mutex_unlock(&g_pso_mtx);
+   if (to_rel) IUnknown_Release((IUnknown *)to_rel);
 }
 
 static void *pso_worker_main(void *arg) {
@@ -329,31 +360,31 @@ static void *pso_worker_main(void *arg) {
       if (!g_pso_q_head) g_pso_q_tail = NULL;
       pthread_mutex_unlock(&g_pso_mtx);
 
-      ID3D12PipelineState *pso = pso_compile_job_body(jb->op, jb->body, jb->blen);
-      uint32_t slot = jb->slot;
-      free(jb);
-
-      ID3D12PipelineState *to_rel = NULL;
-      pthread_mutex_lock(&g_pso_mtx);
-      if (g_async_pso[slot].release_on_done) {
-         to_rel = pso;
-         g_async_pso[slot].pso = NULL;
-         g_async_pso[slot].release_on_done = false;
-         __atomic_store_n(&g_async_pso[slot].state, 0U, __ATOMIC_RELEASE);
-      } else {
-         g_async_pso[slot].pso = pso;
-         __atomic_store_n(&g_async_pso[slot].state, 2U, __ATOMIC_RELEASE);
-      }
-      pthread_cond_broadcast(&g_pso_done_cv);
-      pthread_mutex_unlock(&g_pso_mtx);
-      if (to_rel) IUnknown_Release((IUnknown *)to_rel);
+      pso_finish_popped_job(jb, false);
    }
    return NULL;
 }
 
+static uint32_t pso_configured_workers(void) {
+   const char *e = getenv("NV_D3D12_PSO_WORKERS");
+   if (e && e[0] != '\0') {
+      int v = atoi(e);
+      if (v < 1) return 1U;
+      if ((uint32_t)v > D3D12_PSO_MAX_WORKERS) return D3D12_PSO_MAX_WORKERS;
+      return (uint32_t)v;
+   }
+   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+   if (ncpu <= (long)(D3D12_PSO_MIN_WORKERS + 2U))
+      return D3D12_PSO_MIN_WORKERS;
+   uint32_t w = (uint32_t)(ncpu - 2L);
+   if (w > D3D12_PSO_MAX_WORKERS) w = D3D12_PSO_MAX_WORKERS;
+   return w;
+}
+
 static void pso_pool_init_once(void) {
+   uint32_t want = pso_configured_workers();
    uint32_t started = 0;
-   for (uint32_t i = 0; i < D3D12_PSO_WORKERS; i++) {
+   for (uint32_t i = 0; i < want; i++) {
       pthread_t th;
       if (pthread_create(&th, NULL, pso_worker_main, NULL) == 0) {
          pthread_detach(th);
@@ -361,6 +392,8 @@ static void pso_pool_init_once(void) {
       }
    }
    g_pso_pool_ok = (started > 0);
+   if (g_pso_pool_ok)
+      fprintf(stderr, "[d3d12-vkd] Async PSO compiler pool: %u workers active\n", started);
 }
 
 static void pso_async_enqueue(uint32_t op, const uint8_t *pay, uint32_t plen) {
@@ -400,7 +433,7 @@ static void pso_async_enqueue(uint32_t op, const uint8_t *pay, uint32_t plen) {
    }
 
    /* Synchronous fallback if worker pool unavailable or OOM */
-   ID3D12PipelineState *pso = pso_compile_job_body(op, pay + 8U, blen);
+   ID3D12PipelineState *pso = pso_compile_job_body(op, pay + 8U, blen, true);
    ID3D12PipelineState *old_pso = NULL;
    pthread_mutex_lock(&g_pso_mtx);
    while (g_async_pso[slot].state == 1U)
@@ -416,6 +449,27 @@ static void pso_async_enqueue(uint32_t op, const uint8_t *pay, uint32_t plen) {
 
 static ID3D12PipelineState *pso_wait_slot(uint32_t slot) {
    pthread_mutex_lock(&g_pso_mtx);
+   if (g_async_pso[slot].state == 1U && g_pso_q_head != NULL) {
+      /* Priority work-steal: if the exact PSO needed by SetPipelineState/Reset is still
+       * queued behind background PSOPrecompilePool jobs, unlink and compile it immediately
+       * so UI/progress-bar frames never suffer head-of-line FIFO stalls! */
+      struct d3d12_pso_job *prev = NULL;
+      struct d3d12_pso_job *cur = g_pso_q_head;
+      while (cur) {
+         if (cur->slot == slot) {
+            if (prev) prev->next = cur->next;
+            else g_pso_q_head = cur->next;
+            if (!cur->next) g_pso_q_tail = prev;
+            cur->next = NULL;
+            pthread_mutex_unlock(&g_pso_mtx);
+            pso_finish_popped_job(cur, true);
+            pthread_mutex_lock(&g_pso_mtx);
+            break;
+         }
+         prev = cur;
+         cur = cur->next;
+      }
+   }
    while (g_async_pso[slot].state == 1U)
       pthread_cond_wait(&g_pso_done_cv, &g_pso_mtx);
    ID3D12PipelineState *p = g_async_pso[slot].pso;
