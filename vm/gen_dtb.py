@@ -39,7 +39,7 @@ def main():
         }};""")
     cpus_str = "\n\n".join(cpu_nodes)
 
-    cma_arg = " cma=688M@0x80000000-0xfe000000 rootfstype=ramfs" if args.gpu else ""
+    cma_arg = " cma=1280M@0x80000000-0xfe000000 rootfstype=ramfs" if args.gpu else ""
 
     high_mem_node = """
     memory@500000000 {

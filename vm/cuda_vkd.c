@@ -2387,7 +2387,7 @@ void cuda_vkd_handle_call(uint64_t session_id,
                 finish_u64(ch, pay_buf, CUDA_ERROR_INVALID_VALUE, 0, 0, 0, 0);
                 return;
             }
-            uint8_t *buf = (uint8_t *)calloc(1, (size_t)sr.total_size + 1U);
+            uint8_t *buf = (uint8_t *)calloc(1, (size_t)sr.total_size + 4096U);
             if (!buf) {
                 finish_u64(ch, pay_buf, CUDA_ERROR_OUT_OF_MEMORY, 0, 0, 0, 0);
                 return;

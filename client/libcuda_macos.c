@@ -2671,9 +2671,12 @@ static size_t detect_image_size(const void *image) {
         return inner ? detect_image_size(inner) : 0;
     }
     if (memcmp(p, "\x7f""ELF", 4) == 0) {
-        uint64_t e_shoff = 0;
-        uint16_t e_shentsize = 0, e_shnum16 = 0;
+        uint64_t e_phoff = 0, e_shoff = 0;
+        uint16_t e_phentsize = 0, e_phnum16 = 0, e_shentsize = 0, e_shnum16 = 0;
+        memcpy(&e_phoff, p + 32, 8);
         memcpy(&e_shoff, p + 40, 8);
+        memcpy(&e_phentsize, p + 54, 2);
+        memcpy(&e_phnum16, p + 56, 2);
         memcpy(&e_shentsize, p + 58, 2);
         memcpy(&e_shnum16, p + 60, 2);
         if (e_shentsize != 64 || e_shoff < 64 || e_shoff > limit - 64) return 0;
@@ -2694,6 +2697,27 @@ static size_t detect_image_size(const void *image) {
             if (sh_type != 0 && sh_type != 8 && sh_off <= limit &&
                 sh_sz <= limit - sh_off && sh_off + sh_sz > sz)
                 sz = (size_t)(sh_off + sh_sz);
+        }
+        if (e_phoff && e_phnum16) {
+            uint64_t phnum = e_phnum16;
+            if (phnum == 0xFFFFU) {
+                uint32_t sh0_info = 0;
+                memcpy(&sh0_info, p + e_shoff + 44, 4);
+                phnum = sh0_info;
+            }
+            if (e_phentsize != 56 || e_phoff > limit || phnum > (limit - e_phoff) / e_phentsize)
+                return 0;
+            size_t ph_end = (size_t)(e_phoff + phnum * e_phentsize);
+            if (ph_end > sz) sz = ph_end;
+            for (uint64_t i = 0; i < phnum; i++) {
+                const uint8_t *ph = p + e_phoff + (size_t)(i * e_phentsize);
+                uint64_t p_off = 0, p_filesz = 0;
+                memcpy(&p_off, ph + 8, 8);
+                memcpy(&p_filesz, ph + 32, 8);
+                if (p_off <= limit && p_filesz <= limit - p_off &&
+                    p_filesz > 0 && p_off + p_filesz > sz)
+                    sz = (size_t)(p_off + p_filesz);
+            }
         }
         return sz;
     }
