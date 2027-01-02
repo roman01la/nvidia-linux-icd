@@ -24,11 +24,15 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "nvgpu_client.h"
 #include "nv_vm_daemon.h"
+#include "virtio_pci.h"
+#include "nv_compute_host.h"
+#include "nv_compute_proto.h"
 
 /* Guest physical address map (aligned to Apple DART 0x80000000 identity RAM!) */
 #define GICD_BASE       0x08000000ULL
@@ -40,6 +44,13 @@
 #define RTC0_BASE       0x0C020000ULL
 #define RTC0_SIZE       0x00001000ULL
 #define GPU_INTX_SPI    36U /* IRQ 4 + 32 */
+#define VIRTIO_BLK_SPI  38U /* IRQ 6 + 32 (PCI 00:02.0) */
+#define VIRTIO_FS_SPI   39U /* IRQ 7 + 32 (PCI 00:03.0) */
+#define VIRTIO_CON_SPI  40U /* IRQ 8 + 32 (PCI 00:04.0) */
+
+#define VIRTIO_BLK_BAR0 0x14000000ULL
+#define VIRTIO_FS_BAR0  0x14010000ULL
+#define VIRTIO_CON_BAR0 0x14020000ULL
 
 #define NVGPU_PV_BASE   0x0C010000ULL
 #define NVGPU_PV_SIZE   0x00001000ULL
@@ -172,13 +183,32 @@ static int             g_ram_fd = -1;
 static uint64_t        g_ram_size = (1984ULL << 20);
 static uint8_t        *g_high_ram = NULL;
 static const uint64_t  HIGH_RAM_BASE = 0x0500000000ULL;
-static const uint64_t  HIGH_RAM_SIZE = (8192ULL << 20); /* 8 GiB ZONE_NORMAL CPU RAM (demand-paged, non-DART) */
+static uint64_t        g_high_ram_size = (8192ULL << 20); /* Configurable ZONE_NORMAL CPU RAM (non-DART) */
 static bool            g_daemon_mode = false;
+static bool            g_compute_mode = false;
+static virtio_pci_dev_t g_virtio_blk = {0};
+static virtio_pci_dev_t g_virtio_fs  = {0};
+static virtio_pci_dev_t g_virtio_con = {0};
 static volatile sig_atomic_t g_vm_stop = 0;
 static volatile sig_atomic_t g_got_signal = 0;
 static volatile sig_atomic_t g_daemon_sig = 0;
 static int             g_guest_exit_code = 0;
 static int64_t         g_rtc_offset = 0;
+
+void *nv_vm_gpa_to_host(uint64_t gpa, size_t len) {
+    if (g_ram && gpa >= RAM_BASE && gpa + len <= RAM_BASE + g_ram_size && gpa + len >= gpa) {
+        return g_ram + (gpa - RAM_BASE);
+    }
+    if (g_high_ram && gpa >= HIGH_RAM_BASE &&
+        gpa + len <= HIGH_RAM_BASE + g_high_ram_size && gpa + len >= gpa) {
+        return g_high_ram + (gpa - HIGH_RAM_BASE);
+    }
+    return NULL;
+}
+
+void nv_vm_set_spi(uint32_t intid, bool level) {
+    hv_gic_set_spi(intid, level);
+}
 
 /* =========================================================================
  * Wake all active vCPUs (used on PSCI SYSTEM_OFF or SIGINT/SIGTERM)
@@ -212,8 +242,11 @@ static void *signal_watchdog_main(void *arg) {
     while (!g_vm_stop) {
         if (g_daemon_sig) {
             g_daemon_sig = 0;
-            fprintf(stderr, "\n[nv-vm] Caught signal %d — requesting clean guest nvidia-vkd + rmmod shutdown...\n",
+            fprintf(stderr, "\n[nv-vm] Caught signal %d — requesting clean guest shutdown...\n",
                     (int)g_got_signal);
+            if (g_virtio_con.active) {
+                nv_compute_host_request_stop();
+            }
             nv_daemon_request_stop();
             /* Give guest up to 15s to sync GLCache, exit nvidia-vkd, rmmod nvidia, and PSCI poweroff */
             for (int i = 0; i < 300 && !g_vm_stop; i++) usleep(50000);
@@ -235,10 +268,11 @@ static void *signal_watchdog_main(void *arg) {
 }
 
 /* =========================================================================
- * Runtime FDT /memory@80000000 reg size patcher (keeps DTB 100% synced
- * with actual pinned DART RAM size even if auto-probe steps down)
+ * Runtime FDT /memory@... reg size patcher (keeps DTB 100% synced
+ * with actual pinned DART RAM and configurable ZONE_NORMAL high RAM)
  * ========================================================================= */
-static bool fdt_patch_memory_size(uint8_t *fdt, size_t fdt_sz, uint64_t ram_base, uint64_t ram_size) {
+static bool fdt_patch_memory_node(uint8_t *fdt, size_t fdt_sz, const char *node_name,
+                                  uint64_t ram_base, uint64_t ram_size) {
     if (fdt_sz < 40) return false;
     uint32_t magic = ntohl(*(uint32_t *)(fdt + 0));
     if (magic != 0xD00DFEEDU) return false;
@@ -257,7 +291,7 @@ static bool fdt_patch_memory_size(uint8_t *fdt, size_t fdt_sz, uint64_t ram_base
         if (tok == 1 /* FDT_BEGIN_NODE */) {
             const char *name = (const char *)(fdt + p);
             depth++;
-            if (depth == 2 && strcmp(name, "memory@80000000") == 0) {
+            if (depth == 2 && strcmp(name, node_name) == 0) {
                 in_memory = true;
             }
             size_t nlen = strlen(name) + 1;
@@ -900,11 +934,23 @@ static void vgpu_cfg_write32_locked(uint32_t off, uint32_t val, uint32_t byte_ma
     }
 }
 
+static virtio_pci_dev_t *virtio_find_pci(uint32_t dev) {
+    if (g_virtio_blk.active && dev == g_virtio_blk.pci_dev) return &g_virtio_blk;
+    if (g_virtio_fs.active  && dev == g_virtio_fs.pci_dev)  return &g_virtio_fs;
+    if (g_virtio_con.active && dev == g_virtio_con.pci_dev) return &g_virtio_con;
+    return NULL;
+}
+
 static uint64_t ecam_read(uint64_t off, uint32_t size) {
     uint32_t bus = (uint32_t)((off >> 20) & 0xFFU);
     uint32_t dev = (uint32_t)((off >> 15) & 0x1FU);
     uint32_t fn  = (uint32_t)((off >> 12) & 0x7U);
     uint32_t reg = (uint32_t)(off & 0xFFFU);
+
+    if (bus == 0 && fn == 0) {
+        virtio_pci_dev_t *vdev = virtio_find_pci(dev);
+        if (vdev) return virtio_pci_ecam_read(vdev, reg, size);
+    }
 
     if (!g_gpu.active || bus != 0 || dev != 1 || fn != 0)
         return (size == 1) ? 0xFFULL : ((size == 2) ? 0xFFFFULL : 0xFFFFFFFFULL);
@@ -925,6 +971,14 @@ static void ecam_write(uint64_t off, uint32_t size, uint64_t val) {
     uint32_t dev = (uint32_t)((off >> 15) & 0x1FU);
     uint32_t fn  = (uint32_t)((off >> 12) & 0x7U);
     uint32_t reg = (uint32_t)(off & 0xFFFU);
+
+    if (bus == 0 && fn == 0) {
+        virtio_pci_dev_t *vdev = virtio_find_pci(dev);
+        if (vdev) {
+            virtio_pci_ecam_write(vdev, reg, size, val);
+            return;
+        }
+    }
 
     if (!g_gpu.active || bus != 0 || dev != 1 || fn != 0)
         return;
@@ -1028,8 +1082,9 @@ static bool guest_va_to_gpa(hv_vcpu_t vcpu, uint64_t va, uint64_t *out_gpa) {
         uint32_t shift = page_shift + (3 - lvl) * bits_per_lvl;
         uint64_t idx = (va >> shift) & ((1ULL << bits_per_lvl) - 1ULL);
         uint64_t desc_pa = table_pa + idx * 8ULL;
-        if (desc_pa < RAM_BASE || desc_pa + 8ULL > RAM_BASE + g_ram_size) return false;
-        uint64_t desc = *(uint64_t *)(g_ram + (desc_pa - RAM_BASE));
+        uint64_t *desc_ptr = (uint64_t *)nv_vm_gpa_to_host(desc_pa, 8ULL);
+        if (!desc_ptr) return false;
+        uint64_t desc = *desc_ptr;
         if ((desc & 1ULL) == 0) return false;
         bool is_table = (desc & 2ULL) != 0;
         if (lvl == 3 || !is_table) {
@@ -1090,6 +1145,15 @@ static bool dispatch_mmio(uint64_t ipa, uint32_t size, bool is_write, uint64_t *
         else          *val = ecam_read(off, size);
         return true;
     }
+    if (g_virtio_blk.active && virtio_pci_mmio_access(&g_virtio_blk, ipa, size, is_write, val)) {
+        return true;
+    }
+    if (g_virtio_fs.active && virtio_pci_mmio_access(&g_virtio_fs, ipa, size, is_write, val)) {
+        return true;
+    }
+    if (g_virtio_con.active && virtio_pci_mmio_access(&g_virtio_con, ipa, size, is_write, val)) {
+        return true;
+    }
     if (vgpu_mmio_access(ipa, size, is_write, val)) {
         return true;
     }
@@ -1118,11 +1182,12 @@ static bool emulate_isv0_mmio(hv_vcpu_t vcpu, uint64_t ipa) {
     uint64_t pc = 0;
     hv_vcpu_get_reg(vcpu, HV_REG_PC, &pc);
     uint64_t pc_gpa = 0;
+    uint32_t *insn_ptr = NULL;
     if (!guest_va_to_gpa(vcpu, pc, &pc_gpa) ||
-        pc_gpa < RAM_BASE || pc_gpa + 4 > RAM_BASE + g_ram_size) {
+        !(insn_ptr = (uint32_t *)nv_vm_gpa_to_host(pc_gpa, 4))) {
         return false;
     }
-    uint32_t insn = *(uint32_t *)(g_ram + (pc_gpa - RAM_BASE));
+    uint32_t insn = *insn_ptr;
 
     /* 0. DC ZVA, Xt (0xD50B7420..0xD50B743F): zero 64-byte cache line */
     if ((insn & 0xFFFFFFE0U) == 0xD50B7420U) {
@@ -1423,8 +1488,13 @@ static void run_vcpu_loop(vcpu_slot_t *slot, hv_vcpu_t vcpu, hv_vcpu_exit_t *vex
 }
 
 static void *secondary_vcpu_thread(void *arg) {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     vcpu_slot_t *slot = (vcpu_slot_t *)arg;
+    /* Asymmetric vCPU QoS: keep latency-sensitive vCPUs responsive while preventing
+     * bulk compute threads (vCPU 4+) from starving macOS UI/WindowServer. */
+    qos_class_t qos = g_compute_mode
+                          ? ((slot->cpu_id < 4U) ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT)
+                          : ((slot->cpu_id < 4U) ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED);
+    pthread_set_qos_class_self_np(qos, 0);
     hv_vcpu_t vcpu = 0;
     hv_vcpu_exit_t *vexit = NULL;
     if (hv_vcpu_create(&vcpu, &vexit, NULL) != HV_SUCCESS) {
@@ -1476,7 +1546,7 @@ static bool load_file_to_ram(const char *path, uint8_t *ram, uint64_t gpa, size_
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <kernel_Image> <dtb> <initrd.cpio> [--gpu] [--cpus N]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <kernel_Image> <dtb> <initrd.cpio> [--gpu] [--daemon SOCK] [--compute] [--ram-mb MB] [--disk IMG] [--share TAG=DIR] [--compute-sock SOCK] [--port H[:G]] [--cpus N]\n", argv[0]);
         return 2;
     }
     const char *kernel_path = argv[1];
@@ -1484,11 +1554,21 @@ int main(int argc, char **argv) {
     const char *initrd_path = argv[3];
     bool with_gpu = false;
     const char *daemon_sock = NULL;
+    const char *disk_path = NULL;
+    const char *share_arg = NULL;
+    const char *compute_sock = NULL;
+    uint64_t req_total_ram_mb = 0;
+    nv_port_fwd_t port_fwds[16];
+    int num_port_fwds = 0;
 
     const char *env_cpus = getenv("NV_VM_CPUS");
     if (env_cpus && env_cpus[0]) {
         int n = atoi(env_cpus);
         if (n >= 1 && n <= MAX_VCPUS) g_num_cpus = (uint32_t)n;
+    }
+    const char *env_vm_ram = getenv("NVGPU_VM_RAM_MB");
+    if (env_vm_ram && env_vm_ram[0]) {
+        req_total_ram_mb = strtoull(env_vm_ram, NULL, 0);
     }
 
     for (int i = 4; i < argc; i++) {
@@ -1498,12 +1578,89 @@ int main(int argc, char **argv) {
             daemon_sock = argv[++i];
             with_gpu = true;
             g_daemon_mode = true;
+        } else if (strcmp(argv[i], "--compute") == 0) {
+            g_compute_mode = true;
+            with_gpu = true;
+            g_daemon_mode = true;
+        } else if (strcmp(argv[i], "--ram-mb") == 0 && i + 1 < argc) {
+            req_total_ram_mb = strtoull(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) {
+            disk_path = argv[++i];
+        } else if (strcmp(argv[i], "--share") == 0 && i + 1 < argc) {
+            share_arg = argv[++i];
+        } else if (strcmp(argv[i], "--compute-sock") == 0 && i + 1 < argc) {
+            compute_sock = argv[++i];
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            const char *ps = argv[++i];
+            if (num_port_fwds < 16) {
+                unsigned hp = 0, gp = 0;
+                if (sscanf(ps, "%u:%u", &hp, &gp) == 2 && hp > 0 && gp > 0) {
+                    port_fwds[num_port_fwds].host_port = (uint16_t)hp;
+                    port_fwds[num_port_fwds].guest_port = (uint16_t)gp;
+                    num_port_fwds++;
+                } else if (sscanf(ps, "%u", &hp) == 1 && hp > 0) {
+                    port_fwds[num_port_fwds].host_port = (uint16_t)hp;
+                    port_fwds[num_port_fwds].guest_port = (uint16_t)hp;
+                    num_port_fwds++;
+                }
+            }
         } else if (strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
             int n = atoi(argv[++i]);
             if (n >= 1 && n <= MAX_VCPUS) g_num_cpus = (uint32_t)n;
         }
     }
 
+    /* Compute mode smart defaults (explicit flags always win) */
+    char default_disk_path[512] = {0};
+    char default_share_arg[512] = {0};
+    if (g_compute_mode) {
+        if (!daemon_sock) daemon_sock = "/tmp/nvgpu_vkd.sock";
+        if (!compute_sock) compute_sock = NVC_DEFAULT_SOCK;
+        const char *home = getenv("HOME");
+        if (!share_arg && home && home[0]) {
+            snprintf(default_share_arg, sizeof(default_share_arg), "hosthome=%s", home);
+            share_arg = default_share_arg;
+        }
+        if (!disk_path && home && home[0]) {
+            snprintf(default_disk_path, sizeof(default_disk_path),
+                     "%s/Library/Application Support/NVGPU/compute-rootfs.ext4", home);
+            struct stat dsb;
+            if (stat(default_disk_path, &dsb) == 0 && S_ISREG(dsb.st_mode)) {
+                disk_path = default_disk_path;
+            }
+        }
+        if (num_port_fwds == 0) {
+            static const uint16_t k_def_ports[] = { 8188, 8888, 8000, 6006 };
+            for (size_t i = 0; i < sizeof(k_def_ports) / sizeof(k_def_ports[0]); i++) {
+                port_fwds[num_port_fwds].host_port = k_def_ports[i];
+                port_fwds[num_port_fwds].guest_port = k_def_ports[i];
+                num_port_fwds++;
+            }
+        }
+    }
+
+    /* Size ZONE_NORMAL high RAM (demand-paged, non-DART) safely against host hw.memsize */
+    uint64_t host_mem_bytes = 0;
+    size_t hm_sz = sizeof(host_mem_bytes);
+    if (sysctlbyname("hw.memsize", &host_mem_bytes, &hm_sz, NULL, 0) != 0) {
+        host_mem_bytes = 16ULL << 30;
+    }
+    uint64_t host_mem_mb = host_mem_bytes >> 20;
+    uint64_t safe_cap_mb = (host_mem_mb * 40ULL) / 100ULL;
+    if (safe_cap_mb < 4096ULL) safe_cap_mb = 4096ULL;
+    if (req_total_ram_mb > 0) {
+        uint64_t hi_mb = (req_total_ram_mb > 2048ULL) ? (req_total_ram_mb - 2048ULL) : 2048ULL;
+        if (hi_mb > (host_mem_mb * 60ULL) / 100ULL) hi_mb = (host_mem_mb * 60ULL) / 100ULL;
+        g_high_ram_size = (hi_mb & ~63ULL) << 20;
+    } else if (g_compute_mode) {
+        uint64_t target_total_mb = (safe_cap_mb < 16384ULL) ? safe_cap_mb : 16384ULL;
+        uint64_t hi_mb = (target_total_mb > 2048ULL) ? (target_total_mb - 2048ULL) : 4096ULL;
+        g_high_ram_size = (hi_mb & ~63ULL) << 20;
+    } else {
+        g_high_ram_size = 8192ULL << 20;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_term_signal;
@@ -1559,22 +1716,61 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (with_gpu) {
-        g_high_ram = (uint8_t *)mmap(NULL, HIGH_RAM_SIZE, PROT_READ | PROT_WRITE,
+    if (with_gpu && g_high_ram_size > 0) {
+        g_high_ram = (uint8_t *)mmap(NULL, g_high_ram_size, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANON, -1, 0);
         if (g_high_ram != MAP_FAILED) {
-            hv_return_t hrc = hv_vm_map(g_high_ram, HIGH_RAM_BASE, HIGH_RAM_SIZE,
+            hv_return_t hrc = hv_vm_map(g_high_ram, HIGH_RAM_BASE, g_high_ram_size,
                                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
             if (hrc == HV_SUCCESS) {
                 fprintf(stderr, "[nv-vm] Mapped %llu MiB ZONE_NORMAL CPU RAM @ 0x%llx (demand-paged, non-DART)\n",
-                        (unsigned long long)(HIGH_RAM_SIZE >> 20), (unsigned long long)HIGH_RAM_BASE);
+                        (unsigned long long)(g_high_ram_size >> 20), (unsigned long long)HIGH_RAM_BASE);
             } else {
                 fprintf(stderr, "[nv-vm] WARN: hv_vm_map(high_ram) failed: 0x%x\n", (unsigned)hrc);
-                munmap(g_high_ram, HIGH_RAM_SIZE);
+                munmap(g_high_ram, g_high_ram_size);
                 g_high_ram = NULL;
+                g_high_ram_size = 0;
             }
         } else {
             g_high_ram = NULL;
+            g_high_ram_size = 0;
+        }
+    }
+
+    /* Optional Virtio-PCI compute peripherals (00:02.0 blk, 00:03.0 fs, 00:04.0 console) */
+    char share_guest_path[256] = {0};
+    if (disk_path && disk_path[0]) {
+        if (virtio_blk_init(&g_virtio_blk, disk_path, 2, VIRTIO_BLK_BAR0, VIRTIO_BLK_SPI) != 0) {
+            fprintf(stderr, "[nv-vm] WARN: continuing without virtio-blk '%s'\n", disk_path);
+        }
+    }
+    if (share_arg && share_arg[0]) {
+        char tag[36] = "hosthome";
+        const char *dir = share_arg;
+        const char *eq = strchr(share_arg, '=');
+        if (eq) {
+            size_t tlen = (size_t)(eq - share_arg);
+            if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+            memcpy(tag, share_arg, tlen);
+            tag[tlen] = '\0';
+            dir = eq + 1;
+        }
+        if (virtio_fs_init(&g_virtio_fs, tag, dir, 3, VIRTIO_FS_BAR0, VIRTIO_FS_SPI) == 0) {
+            char resolved[PATH_MAX];
+            if (realpath(dir, resolved)) {
+                strncpy(share_guest_path, resolved, sizeof(share_guest_path) - 1);
+            } else {
+                strncpy(share_guest_path, dir, sizeof(share_guest_path) - 1);
+            }
+        }
+    }
+    if (compute_sock && compute_sock[0]) {
+        if (virtio_console_init(&g_virtio_con, 4, VIRTIO_CON_BAR0, VIRTIO_CON_SPI,
+                                nv_compute_host_on_console_rx, NULL) == 0) {
+            if (nv_compute_host_init(&g_virtio_con, compute_sock, share_guest_path,
+                                     port_fwds, num_port_fwds) != 0) {
+                virtio_console_shutdown(&g_virtio_con);
+            }
         }
     }
 
@@ -1600,13 +1796,19 @@ int main(int argc, char **argv) {
         hv_vm_destroy();
         return 1;
     }
-    fdt_patch_memory_size(g_ram + (DTB_GPA - RAM_BASE), dsz, RAM_BASE, g_ram_size);
+    fdt_patch_memory_node(g_ram + (DTB_GPA - RAM_BASE), dsz, "memory@80000000", RAM_BASE, g_ram_size);
+    if (with_gpu && g_high_ram && g_high_ram_size > 0) {
+        fdt_patch_memory_node(g_ram + (DTB_GPA - RAM_BASE), dsz, "memory@500000000",
+                              HIGH_RAM_BASE, g_high_ram_size);
+    }
 
-    fprintf(stderr, "[nv-vm] Loaded: kernel=%.2f MiB @ 0x%llx, dtb=%zu B @ 0x%llx, initrd=%.2f MiB @ 0x%llx (gpu=%d cpus=%u ram=%llu MiB)\n",
+    fprintf(stderr, "[nv-vm] Loaded: kernel=%.2f MiB @ 0x%llx, dtb=%zu B @ 0x%llx, initrd=%.2f MiB @ 0x%llx (gpu=%d compute=%d cpus=%u ram=%llu+%llu MiB)\n",
             (double)ksz / (1024.0 * 1024.0), (unsigned long long)KERNEL_GPA,
             dsz, (unsigned long long)DTB_GPA,
             (double)isz / (1024.0 * 1024.0), (unsigned long long)INITRD_GPA,
-            (int)with_gpu, g_num_cpus, (unsigned long long)(g_ram_size >> 20));
+            (int)with_gpu, (int)g_compute_mode, g_num_cpus,
+            (unsigned long long)(g_ram_size >> 20),
+            (unsigned long long)(g_high_ram ? (g_high_ram_size >> 20) : 0ULL));
 
     pthread_t sig_thread;
     pthread_create(&sig_thread, NULL, signal_watchdog_main, NULL);
@@ -1659,11 +1861,17 @@ int main(int argc, char **argv) {
     pthread_join(sig_thread, NULL);
 
     fflush(stdout);
+    if (g_virtio_con.active) {
+        nv_compute_host_shutdown();
+        virtio_console_shutdown(&g_virtio_con);
+    }
+    if (g_virtio_fs.active)  virtio_fs_shutdown(&g_virtio_fs);
+    if (g_virtio_blk.active) virtio_blk_shutdown(&g_virtio_blk);
     if (daemon_sock) nv_daemon_shutdown();
     vgpu_shutdown();
     if (g_high_ram) {
-        hv_vm_unmap(HIGH_RAM_BASE, HIGH_RAM_SIZE);
-        munmap(g_high_ram, HIGH_RAM_SIZE);
+        hv_vm_unmap(HIGH_RAM_BASE, g_high_ram_size);
+        munmap(g_high_ram, g_high_ram_size);
         g_high_ram = NULL;
     }
     hv_vm_unmap(RAM_BASE, g_ram_size);

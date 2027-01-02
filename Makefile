@@ -10,18 +10,29 @@ VKD3D_ARM64 = $(BUILD)/vkd3d-arm64-linux
 
 BUILD = build
 
-all: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos
+all: $(BUILD)/nv-vm $(BUILD)/nvgpu-exec $(BUILD)/nvgpu-guestd $(BUILD)/nvidia-vkd $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-# Hypervisor.framework ARM64 Linux Micro-VM + RTX 5070 passthrough + AF_UNIX NVK_VKD daemon relay
-$(BUILD)/nv-vm: vm/nv_vm.c vm/nv_vm_daemon.c vm/nv_vm_daemon.h vm/nv_bridge_proto.h vm/nv_vm.entitlements $(KEXT_ROOT)/userspace/nvgpu_client.c | $(BUILD)
+# Hypervisor.framework ARM64 Linux Micro-VM + RTX 5070 passthrough + AF_UNIX NVK_VKD daemon + Virtio Compute
+$(BUILD)/nv-vm: vm/nv_vm.c vm/nv_vm_daemon.c vm/nv_vm_daemon.h vm/nv_bridge_proto.h \
+                vm/virtio_pci.c vm/virtio_pci.h vm/virtio_blk.c vm/virtio_fs.c vm/virtio_console.c \
+                vm/nv_compute_host.c vm/nv_compute_host.h vm/nv_compute_proto.h \
+                vm/nv_vm.entitlements $(KEXT_ROOT)/userspace/nvgpu_client.c | $(BUILD)
 	$(CC) -arch arm64 -O2 -Wall -Wextra -Wno-unused-function \
 	  -Ivm -I$(THUNK_ROOT) -I$(KEXT_ROOT)/userspace -I$(KEXT_ROOT)/include \
-	  vm/nv_vm.c vm/nv_vm_daemon.c $(KEXT_ROOT)/userspace/nvgpu_client.c \
+	  vm/nv_vm.c vm/nv_vm_daemon.c vm/virtio_pci.c vm/virtio_blk.c vm/virtio_fs.c vm/virtio_console.c vm/nv_compute_host.c \
+	  $(KEXT_ROOT)/userspace/nvgpu_client.c \
 	  -framework Hypervisor -framework IOKit -framework CoreFoundation -lpthread -o $@
 	codesign -f -s - --entitlements vm/nv_vm.entitlements $@
+
+$(BUILD)/nvgpu-exec: vm/nvgpu_exec.c vm/nv_compute_proto.h | $(BUILD)
+	$(CC) -arch arm64 -O2 -Wall -Wextra -Ivm vm/nvgpu_exec.c -o $@
+
+$(BUILD)/nvgpu-guestd: vm/nvgpu_guestd.c vm/nv_compute_proto.h | $(BUILD)
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -s -Wall -Wextra -Wno-unused-parameter \
+	  -Ivm vm/nvgpu_guestd.c -lutil -lpthread -o $@
 
 $(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_ycocg_tile4x4_spv.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h $(D3D12_PROXY_ROOT)/d3d12_vm_ser.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
 	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end \
@@ -84,7 +95,7 @@ $(BUILD)/initrd_m3.cpio: $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux vm/build
 $(BUILD)/nv_vm_m3.dtb: $(BUILD)/initrd_m3.cpio vm/gen_dtb.py
 	python3 vm/gen_dtb.py $(BUILD)/initrd_m3.cpio $@ --gpu
 
-$(BUILD)/initrd_vkd.cpio: $(BUILD)/nvidia-vkd vm/build_initrd.py linux-guest/modules/nvidia.ko linux-guest/modules/nvbridge.ko
+$(BUILD)/initrd_vkd.cpio: $(BUILD)/nvidia-vkd $(BUILD)/nvgpu-guestd vm/build_initrd.py linux-guest/modules/nvidia.ko linux-guest/modules/nvbridge.ko
 	python3 vm/build_initrd.py --daemon
 
 $(BUILD)/nv_vm_vkd.dtb: $(BUILD)/initrd_vkd.cpio vm/gen_dtb.py
@@ -96,7 +107,7 @@ test-gpu: $(BUILD)/nv-vm $(BUILD)/nv_vm_gpu.dtb $(BUILD)/initrd_gpu.cpio
 test-m3: $(BUILD)/nv-vm $(BUILD)/nv_vm_m3.dtb $(BUILD)/initrd_m3.cpio
 	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm_m3.dtb $(BUILD)/initrd_m3.cpio --gpu
 
-daemon-assets: $(BUILD)/nv-vm $(BUILD)/nvidia-vkd $(BUILD)/nv_vm_vkd.dtb $(BUILD)/initrd_vkd.cpio
+daemon-assets: $(BUILD)/nv-vm $(BUILD)/nvgpu-exec $(BUILD)/nvgpu-guestd $(BUILD)/nvidia-vkd $(BUILD)/nv_vm_vkd.dtb $(BUILD)/initrd_vkd.cpio
 
 clean:
 	rm -rf $(BUILD)

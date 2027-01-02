@@ -17,6 +17,7 @@ GUEST_M2  = PROJ / "build" / "test_m2_gpu"
 GUEST_M3  = PROJ / "build" / "test_m3_vk_linux"
 GUEST_D3D12 = PROJ / "build" / "test_vkd3d_guest.stripped"
 GUEST_VKD = PROJ / "build" / "nvidia-vkd"
+GUEST_COMPUTED = PROJ / "build" / "nvgpu-guestd"
 
 INIT_M2_GPU = b"""#!/bin/sh
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin
@@ -106,8 +107,15 @@ export MALLOC_ARENA_MAX=2
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/busybox mkdir -p /tmp /tmp/nv_glcache /dev/shm
+/bin/busybox mkdir -p /tmp /tmp/nv_glcache /dev/shm /dev/pts /opt/nvgpu /mnt/host /root /run /var/tmp
 /bin/busybox mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+/bin/busybox mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+# Install standard POSIX utility symlinks (ls, tar, gzip, find, env, ip, etc.)
+/bin/busybox --install -s /bin 2>/dev/null || true
+/bin/busybox ln -sf /bin/busybox /usr/bin/env 2>/dev/null || true
+/bin/busybox ip link set lo up 2>/dev/null || /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null || true
+/bin/busybox hostname nvgpu-vm 2>/dev/null || true
 
 /bin/busybox insmod /lib/modules/nvbridge.ko
 for dep in /lib/modules/deps/*.ko; do
@@ -127,11 +135,50 @@ if [ "$RC_INS" = "0" ] && [ -f /lib/modules/nvidia-uvm.ko ]; then
     fi
 fi
 
+# Compute mode: load virtio-blk + ext4 if compute disk or virtio-console is attached
+if [ -d /lib/modules/compute ] && [ -e /sys/bus/pci/devices/0000:00:02.0 ]; then
+    for mod in /lib/modules/compute/*.ko; do
+        [ -f "$mod" ] && /bin/busybox insmod "$mod" 2>/dev/null || true
+    done
+    # Wait briefly for /dev/vda device node
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -b /dev/vda ] && break
+        /bin/busybox usleep 50000 2>/dev/null || /bin/busybox sleep 1
+    done
+    if [ -b /dev/vda ]; then
+        if /bin/busybox mount -t ext4 -o noatime /dev/vda /opt/nvgpu; then
+            /bin/busybox mkdir -p /opt/nvgpu/bin /opt/nvgpu/lib /opt/nvgpu/tmp \
+                /opt/nvgpu/cache/hf /opt/nvgpu/cache/torch /opt/nvgpu/cache/triton \
+                /opt/nvgpu/cache/uv /opt/nvgpu/cache/pip
+            echo "[init] Mounted /dev/vda (ext4) at /opt/nvgpu"
+        else
+            echo "[init] WARN: mount /dev/vda /opt/nvgpu failed"
+        fi
+    fi
+fi
+
+# Mount host directory over virtio-fs if PCI 00:03.0 is present
+if [ -e /sys/bus/pci/devices/0000:00:03.0 ]; then
+    if /bin/busybox mount -t virtiofs hosthome /mnt/host 2>/dev/null; then
+        echo "[init] Mounted virtiofs 'hosthome' at /mnt/host"
+    else
+        echo "[init] WARN: mount -t virtiofs hosthome /mnt/host failed"
+    fi
+fi
+
 # Reclaim ~160 MiB of DART RAM from loaded firmware & module copies in ramfs
 /bin/busybox rm -rf /lib/firmware/nvidia /lib/modules
 
-echo "[init] Online CPUs: $(/bin/busybox grep -c '^processor' /proc/cpuinfo), $(/bin/busybox grep '^MemAvailable' /proc/meminfo), $(/bin/busybox grep '^CmaFree' /proc/meminfo)"
+echo "[init] Online CPUs: $(/bin/busybox grep -c '^processor' /proc/cpuinfo), $(/bin/busybox grep '^MemTotal' /proc/meminfo), $(/bin/busybox grep '^MemAvailable' /proc/meminfo), $(/bin/busybox grep '^CmaFree' /proc/meminfo)"
 echo "[init] CPU $(/bin/busybox grep -m1 '^Features' /proc/cpuinfo)"
+
+GUESTD_PID=""
+if [ -x /bin/nvgpu-guestd ] && [ -e /dev/hvc0 ]; then
+    /bin/nvgpu-guestd &
+    GUESTD_PID=$!
+    echo "[init] Started nvgpu-guestd (pid=$GUESTD_PID)"
+fi
+
 RC=1
 if [ "$RC_INS" = "0" ]; then
     /bin/nvidia-vkd
@@ -139,6 +186,13 @@ if [ "$RC_INS" = "0" ]; then
 fi
 echo "[init] nvidia-vkd exited with RC=$RC"
 
+if [ -n "$GUESTD_PID" ]; then
+    /bin/busybox kill -TERM "$GUESTD_PID" 2>/dev/null || true
+    wait "$GUESTD_PID" 2>/dev/null || true
+fi
+/bin/busybox sync
+/bin/busybox umount /opt/nvgpu 2>/dev/null || true
+/bin/busybox umount /mnt/host 2>/dev/null || true
 /bin/busybox rmmod nvidia-uvm 2>/dev/null || true
 /bin/busybox rmmod nvidia 2>/dev/null || true
 /bin/busybox rmmod nvbridge 2>/dev/null || true
@@ -242,9 +296,29 @@ def main():
     cb = CpioBuilder(out_cpio)
 
     for d in ("bin", "sbin", "dev", "proc", "sys", "tmp", "lib", "lib/aarch64-linux-gnu",
-              "lib/modules", "lib/modules/deps", "lib/firmware/nvidia/620.85.02",
+              "lib/modules", "lib/modules/deps", "lib/modules/compute",
+              "lib/firmware/nvidia/620.85.02",
               "usr", "usr/bin", "usr/lib", "usr/lib/aarch64-linux-gnu", "etc"):
         cb.add_dir(d)
+
+    cb.add_file("etc/hosts", b"127.0.0.1 localhost nvgpu-vm\n::1 localhost\n", 0o644)
+    cb.add_file("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+    cb.add_file("etc/group", b"root:x:0:\n", 0o644)
+    cb.add_file("etc/nsswitch.conf", b"passwd: files\ngroup: files\nhosts: files dns\n", 0o644)
+    cb.add_file("sbin/ldconfig", b"""#!/bin/sh
+if [ "$1" = "-p" ]; then
+    echo "libs in cache:"
+    for d in /usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /opt/nvgpu/lib; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*.so*; do
+            [ -e "$f" ] || continue
+            b=$(/bin/busybox basename "$f")
+            printf '\\t%s (libc6,AArch64) => %s\\n' "$b" "$f"
+        done
+    done
+fi
+exit 0
+""", 0o755)
 
     cb.add_tree(ROOTFS)
 
@@ -289,12 +363,18 @@ def main():
         if deps_dir.exists():
             for dep in sorted(deps_dir.glob("*.ko")):
                 cb.add_file(f"lib/modules/deps/{dep.name}", dep.read_bytes(), 0o644)
+        compute_dir = MODULES / "compute"
+        if daemon_mode and compute_dir.exists():
+            for cm in sorted(compute_dir.glob("*.ko")):
+                cb.add_file(f"lib/modules/compute/{cm.name}", cm.read_bytes(), 0o644)
         for fw in ("gsp_ga10x.bin", "ucodes_ga10x.bin"):
             fp = FIRMWARE / fw
             if fp.exists():
                 cb.add_file(f"lib/firmware/nvidia/620.85.02/{fw}", fp.read_bytes(), 0o644)
         if daemon_mode:
             cb.add_file("bin/nvidia-vkd", GUEST_VKD.read_bytes(), 0o755)
+            if GUEST_COMPUTED.exists():
+                cb.add_file("bin/nvgpu-guestd", GUEST_COMPUTED.read_bytes(), 0o755)
             cb.add_file("init", INIT_VKD_DAEMON, 0o755)
         else:
             cb.add_file("bin/test_m2_gpu", GUEST_M2.read_bytes(), 0o755)

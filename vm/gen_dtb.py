@@ -69,11 +69,12 @@ def main():
         dma-ranges = <0x02000000 0x0 0x80000000  0x0 0x80000000  0x0 0x7e000000>;
         ranges = <0x02000000 0x0 0x10000000  0x0 0x10000000  0x0 0x2f000000>,
                  <0x43000000 0x1 0x00000000  0x1 0x00000000  0x2 0x00000000>;
-        interrupt-map-mask = <0x1800 0 0 7>;
+        interrupt-map-mask = <0x3800 0 0 7>;
         interrupt-map = <0x0000 0 0 1 &intc 0 0 0 4 4>,
                         <0x0800 0 0 1 &intc 0 0 0 4 4>,
-                        <0x1000 0 0 1 &intc 0 0 0 4 4>,
-                        <0x1800 0 0 1 &intc 0 0 0 4 4>;
+                        <0x1000 0 0 1 &intc 0 0 0 6 4>,
+                        <0x1800 0 0 1 &intc 0 0 0 7 4>,
+                        <0x2000 0 0 1 &intc 0 0 0 8 4>;
     };
 """ if args.gpu else ""
 
