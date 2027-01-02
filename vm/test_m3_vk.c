@@ -4,7 +4,7 @@
  *
  * Compiles identically for:
  *   - Linux ARM64 guest (unmodified NVIDIA 620.85.02 libGLX_nvidia.so.0)
- *   - macOS ARM64 host  (Mesa NVK+NAK libvulkan_nouveau.dylib)
+ *   - macOS host        (vk-arm64-thunk libvulkan_nouveau_thunk.dylib -> nv-vm)
  *
  * Tests & benchmarks:
  *   0. Device properties, memory heaps (VRAM / ReBAR BAR1 / sysmem), key extensions
@@ -32,7 +32,7 @@
 
 #ifndef DEFAULT_ICD_LIB
 #ifdef __APPLE__
-#define DEFAULT_ICD_LIB "../mesa-nvk-macos/build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib"
+#define DEFAULT_ICD_LIB "../win-stack/vk-arm64-thunk/build/libvulkan_nouveau_thunk.dylib"
 #else
 #define DEFAULT_ICD_LIB "libGLX_nvidia.so.0"
 #endif

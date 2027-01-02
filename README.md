@@ -4,13 +4,12 @@
 
 Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), kernel bridge (`nvbridge.ko`), and guest Vulkan/D3D12 daemon (`nvidia-vkd` + `d3d12_vkd.c`) that runs the **official NVIDIA ARM64 Linux 620.85.02 Vulkan ICD** and **native ARM64 Linux VKD3D-Proton 3.2** directly against an external **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, 12 GB GDDR7)** passed through from Apple Silicon macOS via [`NVGPUDirect.kext`](https://github.com/roman01la/nvgpu-apple-kext).
 
-This repository is part of the five-repo NVGPU stack:
+This repository is part of the four-repo NVGPU stack:
 
-- **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` v1.2.4 (BAR0/ReBAR BAR1/BAR2 passthrough, DART DMA, primary ISR), GSP-RM compute stack, and `nvgpu-brokerd`.
-- **nvidia-linux-icd** *(this repo)* — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), `nvbridge.ko`, and `nvidia-vkd` / `d3d12_vkd.c` running official NVIDIA 620.85.02 ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2.
-- **[mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal `libvulkan_nouveau.dylib`.
-- **[win-stack](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and verification tests.
-- **[nvgpu-installer](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (automatic first-run runtime setup, live MetalFX / 2× FG / HUD controls, and self-updater).
+- **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` v1.2.4 (BAR0/ReBAR BAR1/BAR2 passthrough, DART DMA, primary ISR), GSP-RM bare-metal CUDA 13 / compute stack, and `nvgpu-brokerd`.
+- **nvidia-linux-icd** *(this repo)* — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), `nvbridge.ko`, universal `libcuda.dylib`, Blackwell 9th-Gen `NVENC`/`NVDEC` + macOS `VideoToolbox` (`libnvgpu_videotoolbox.dylib`, `libnvidia-encode.dylib`, `libnvcuvid.dylib`), and `nvidia-vkd` / `d3d12_vkd.c` running official NVIDIA 620.85.02 ARM64 Vulkan + CUDA 13 + native ARM64 VKD3D-Proton 3.2.
+- **[win-stack](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, `nvcuda-shim`, and verification tests.
+- **[nvgpu-installer](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (automatic first-run runtime setup, CUDA 13 compute controls, live MetalFX / 2× FG / HUD controls, and self-updater).
 
 ---
 
@@ -52,6 +51,7 @@ flowchart TB
 - **Multi-Process Client Isolation & Automatic NVML `P0` Boost (`vm/nv_vm_daemon.c`, `vm/nvidia_vkd.c`):** Isolates per-process Unix socket and shared-memory ring sessions across multi-launcher trees (e.g. Steam → Rockstar Games Launcher → DX12 game) and automatically locks RTX 5070 `P0` performance clocks + persistence mode while swapchains are active.
 - **2:1 `YCoCg-422` GPU Compute WSI Readback:** Packs swapchain frames on an async compute queue into 2:1 `YCoCg-422` (`~3.83 MB/frame` at `1728×1117`, cutting USB4 PCIe TX bandwidth in half) for sub-0.2 ms Metal presentation on the host Mac display.
 - **Full Blackwell Vulkan Extension Coverage (75 Device Extensions):** Exposes `VK_EXT_descriptor_heap`, `VK_EXT_device_generated_commands`, `VK_KHR_device_address_commands`, `VK_KHR_maintenance11`, `VK_EXT/NV_ray_tracing_invocation_reorder` (SER), `VK_KHR_opacity_micromap` (OMM), `VK_NV_ray_tracing_linear_swept_spheres`, `VK_NV_memory_decompression`, `VK_KHR_cooperative_matrix`, and `VK_NVX_binary_import` (powering DLSS 4 Super Resolution and 2×–4× Multi-Frame Generation).
+- **Blackwell 9th-Gen Hardware `NVENC` / `NVDEC` & macOS `VideoToolbox` (`vm/video_vkd.c`, `client/libnvgpu_videotoolbox.cpp`):** End-to-end zero-copy CMA shared-memory H.264 & HEVC (8-bit NV12 and 10-bit P010 `Main10`) hardware video encoding and decoding via guest `libnvidia-encode.so.1` and `libnvcuvid.so.1`, exposed both as Universal macOS `libnvidia-encode.dylib` / `libnvcuvid.dylib` bridges and as a macOS `VideoToolbox` encoder/decoder plugin (`nvgpu video ffmpeg -hwaccel videotoolbox ... -c:v hevc_videotoolbox`).
 - **Dirty-Aware Persistent Shader & Pipeline Cache (`vm/nv_vm_daemon.c`, `vm/nvidia_vkd.c`):** Persists both NVIDIA's `GLCache` and `vkd3d-proton`'s SPIR-V pipeline cache in `~/.cache/nvidia-linux-icd/glcache.pack` using `23 MiB` streaming chunks (~680 ms restore for 1.2 GiB) and an order-independent `(count, size, mtime)` fingerprint that skips re-packing on clean exit when unchanged.
 - **1:1 DART CMA + Zero-Copy `ZONE_DMA32` Page-Stitched Allocator (`linux-guest/nvbridge/`, `vm/d3d12_vkd.c`):** Custom guest kernel module providing contiguous `DMA32/CMA` slabs imported via `VK_EXT_external_memory_host`, paired with `/proc/self/pagemap` → `g_ram_fd` 4 KB `MAP_FIXED` extent stitching so non-CMA `nvidia.ko` `ZONE_DMA32` allocations also map zero-copy into Wine (`ID3D12Resource::Map`) across the full `2016 MiB` 1:1 DART pool.
 
@@ -77,7 +77,7 @@ flowchart TB
 
 Proprietary NVIDIA driver blobs, Linux kernel binaries, rootfs archives, and build outputs are excluded via `.gitignore`. Populate locally before building `daemon-assets`:
 
-- Sibling checkouts of [nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext), [win-stack](https://github.com/roman01la/win-stack), and [mesa-nvk-macos](https://github.com/roman01la/mesa-nvk-macos).
+- Sibling checkouts of [nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext) and [win-stack](https://github.com/roman01la/win-stack).
 - `zig` (tested with `0.17.1`, override via `ZIG=/path/to/zig`) for cross-compiling `aarch64-linux-gnu.2.36` guest binaries and `libvkd3d-proton.a`.
 - `vendor/nv620/` — extracted ARM64 userspace libraries from NVIDIA Linux driver `620.85.02` (`libGLX_nvidia.so`, `libnvidia-glcore.so`, `libnvidia-gpucomp.so`, `libnvidia-rtcore.so`, `nvidia_icd.json`, etc.).
 - `linux-guest/` — ARM64 Linux kernel `Image`, minimal `rootfs/`, `firmware/` (`gsp_ga10x.bin`), and built `modules/` (`nvidia.ko`, `nvidia-uvm.ko`, `nvbridge.ko`).

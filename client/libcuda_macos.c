@@ -7,14 +7,18 @@
  * RTX 50-series Blackwell hardware.
  *
  * Features:
- *   - ~120 CUDA 12/13 Driver API entrypoints + cuGetProcAddress / _v2
+ *   - ~155 CUDA 12/13 Driver API entrypoints + cuGetProcAddress / _v2
+ *   - Batched async command stream (NV_CUDA_OP_BATCH_ASYNC, up to 256 cmds / 256 KiB)
+ *   - Zero-IPC shared-memory CUevent completion polling via sem_pool
  *   - Full PTX -> sm_120 JIT, CUBIN, Fatbinary, and cuLink* JIT linker
  *   - Zero-copy DART CMA cuMemHostAlloc / cuMemAllocHost (NV_BRIDGE_FD_RAM)
- *   - Exact kernelParams** packing via cuFuncGetParamInfo (no guessing)
+ *   - nvidia-uvm.ko Managed Memory (cuMemAllocManaged / PrefetchAsync_v2 / Advise_v2)
+ *   - Blender Cycles 2D/3D pitched copies, CUarray, CUmipmappedArray & CUtexObject
+ *   - Host-safe occupancy calculators (never leaking host callbacks to guest)
  *   - Virtual Memory Management (cuMemCreate / AddressReserve / Map / SetAccess)
- *   - CUDA Graphs (capture, instantiate, launch, upload)
+ *   - CUDA Graphs (capture, instantiate, batched launch, upload)
  *   - Same-VM Vulkan <-> CUDA External Memory & Semaphore interop
- *   - Per-thread CUDA context stack + concurrent multi-channel execution
+ *   - OptiX / NVENC / NVDEC guest capability & RPC bridge hooks
  */
 #include "nv_bridge_proto.h"
 #include "nv_cuda_proto.h"
@@ -29,9 +33,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -51,7 +57,11 @@ typedef void    *CUgraph;
 typedef void    *CUgraphExec;
 typedef void    *CUexternalMemory;
 typedef void    *CUexternalSemaphore;
+typedef void    *CUarray;
+typedef void    *CUmipmappedArray;
+typedef uint64_t CUtexObject;
 typedef uint64_t CUmemGenericAllocationHandle;
+typedef size_t (*CUoccupancyB2DSize)(int blockSize);
 
 #define CUDA_SUCCESS                    0
 #define CUDA_ERROR_INVALID_VALUE        1
@@ -64,6 +74,7 @@ typedef uint64_t CUmemGenericAllocationHandle;
 #define CUDA_ERROR_INVALID_CONTEXT      201
 #define CUDA_ERROR_NO_BINARY_FOR_GPU    209
 #define CUDA_ERROR_FILE_NOT_FOUND       301
+#define CUDA_ERROR_INVALID_HANDLE       400
 #define CUDA_ERROR_NOT_FOUND            500
 #define CUDA_ERROR_NOT_READY            600
 #define CUDA_ERROR_LAUNCH_FAILED        719
@@ -77,20 +88,130 @@ typedef uint64_t CUmemGenericAllocationHandle;
 typedef struct { uint8_t bytes[16]; } CUuuid;
 
 typedef struct {
+    size_t       Width;
+    size_t       Height;
+    int          Format;
+    unsigned int NumChannels;
+} CUDA_ARRAY_DESCRIPTOR;
+
+typedef struct {
+    size_t       Width;
+    size_t       Height;
+    size_t       Depth;
+    int          Format;
+    unsigned int NumChannels;
+    unsigned int Flags;
+} CUDA_ARRAY3D_DESCRIPTOR;
+
+typedef struct {
     size_t srcXInBytes, srcY;
     int    srcMemoryType;
     const void *srcHost;
     CUdeviceptr srcDevice;
-    void  *srcArray;
+    CUarray srcArray;
     size_t srcPitch;
     size_t dstXInBytes, dstY;
     int    dstMemoryType;
     void  *dstHost;
     CUdeviceptr dstDevice;
-    void  *dstArray;
+    CUarray dstArray;
     size_t dstPitch;
     size_t WidthInBytes, Height;
 } CUDA_MEMCPY2D;
+
+typedef struct {
+    size_t srcXInBytes, srcY, srcZ;
+    size_t srcLOD;
+    int    srcMemoryType;
+    const void *srcHost;
+    CUdeviceptr srcDevice;
+    CUarray srcArray;
+    void  *reserved0;
+    size_t srcPitch;
+    size_t srcHeight;
+    size_t dstXInBytes, dstY, dstZ;
+    size_t dstLOD;
+    int    dstMemoryType;
+    void  *dstHost;
+    CUdeviceptr dstDevice;
+    CUarray dstArray;
+    void  *reserved1;
+    size_t dstPitch;
+    size_t dstHeight;
+    size_t WidthInBytes;
+    size_t Height;
+    size_t Depth;
+} CUDA_MEMCPY3D;
+
+typedef struct {
+    int resType;
+    union {
+        struct { CUarray hArray; } array;
+        struct { CUmipmappedArray hMipmappedArray; } mipmap;
+        struct {
+            CUdeviceptr  devPtr;
+            int          format;
+            unsigned int numChannels;
+            size_t       sizeInBytes;
+        } linear;
+        struct {
+            CUdeviceptr  devPtr;
+            int          format;
+            unsigned int numChannels;
+            size_t       width;
+            size_t       height;
+            size_t       pitchInBytes;
+        } pitch2D;
+        struct { int reserved[32]; } reserved;
+    } res;
+    unsigned int flags;
+} CUDA_RESOURCE_DESC;
+
+typedef struct {
+    int          addressMode[3];
+    int          filterMode;
+    unsigned int flags;
+    unsigned int maxAnisotropy;
+    int          mipmapFilterMode;
+    float        mipmapLevelBias;
+    float        minMipmapLevelClamp;
+    float        maxMipmapLevelClamp;
+    float        borderColor[4];
+    int          reserved[12];
+} CUDA_TEXTURE_DESC;
+
+typedef struct {
+    int          format;
+    size_t       width;
+    size_t       height;
+    size_t       depth;
+    unsigned int firstMipmapLevel;
+    unsigned int lastMipmapLevel;
+    unsigned int firstLayer;
+    unsigned int lastLayer;
+    unsigned int reserved[16];
+} CUDA_RESOURCE_VIEW_DESC;
+
+typedef struct {
+    int  id;
+    char pad[4];
+    union {
+        char pad[64];
+    } value;
+} CUlaunchAttribute;
+
+typedef struct {
+    unsigned int       gridDimX;
+    unsigned int       gridDimY;
+    unsigned int       gridDimZ;
+    unsigned int       blockDimX;
+    unsigned int       blockDimY;
+    unsigned int       blockDimZ;
+    unsigned int       sharedMemBytes;
+    CUstream           hStream;
+    CUlaunchAttribute *attrs;
+    unsigned int       numAttrs;
+} CUlaunchConfig;
 
 typedef struct {
     int type;
@@ -167,6 +288,14 @@ typedef struct {
     unsigned int reserved[16];
 } CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS;
 
+_Static_assert(sizeof(CUDA_ARRAY_DESCRIPTOR) == 24, "CUDA_ARRAY_DESCRIPTOR ABI");
+_Static_assert(sizeof(CUDA_ARRAY3D_DESCRIPTOR) == 40, "CUDA_ARRAY3D_DESCRIPTOR ABI");
+_Static_assert(sizeof(CUDA_MEMCPY3D) == 200, "CUDA_MEMCPY3D ABI");
+_Static_assert(sizeof(CUDA_RESOURCE_DESC) == 144, "CUDA_RESOURCE_DESC ABI");
+_Static_assert(sizeof(CUDA_TEXTURE_DESC) == 104, "CUDA_TEXTURE_DESC ABI");
+_Static_assert(sizeof(CUDA_RESOURCE_VIEW_DESC) == 112, "CUDA_RESOURCE_VIEW_DESC ABI");
+_Static_assert(sizeof(CUlaunchAttribute) == 72, "CUlaunchAttribute ABI");
+
 /* ============================================================================
  * Transport Layer: Direct Shared-Memory Bridge (g_ctrl_shm) + AF_UNIX Fallback
  * ============================================================================ */
@@ -191,6 +320,11 @@ static uint32_t                   g_big_size = 0;
 
 /* Cached g_ram_fd from first cuMemHostAlloc */
 static int g_ram_fd = -1;
+
+/* Diagnostic telemetry counters */
+static uint64_t g_stat_batch_flushes = 0;
+static uint64_t g_stat_batched_ops = 0;
+static uint64_t g_stat_zero_ipc_queries = 0;
 
 static inline void cpu_pause(void) {
 #if defined(__aarch64__)
@@ -338,15 +472,19 @@ static bool ensure_connected(void) {
     pthread_mutex_lock(&g_conn_mtx);
     if (g_connected) { pthread_mutex_unlock(&g_conn_mtx); return true; }
 
-    const char *cands[4] = {
-        getenv("NVK_VKD_SOCK"),
-        "/tmp/nvk_vkd.sock",
-        "/tmp/nvgpu_vkd.sock",
-        NULL
-    };
+    const char *env_sock = getenv("NVK_VKD_SOCK");
     int fd = -1;
-    for (int i = 0; i < 3 && fd < 0; i++) {
-        fd = try_connect_path(cands[i]);
+    if (env_sock && env_sock[0]) {
+        fd = try_connect_path(env_sock);
+    } else {
+        const char *cands[3] = {
+            "/tmp/nvk_vkd.sock",
+            "/tmp/nvgpu_vkd.sock",
+            NULL
+        };
+        for (int i = 0; i < 2 && fd < 0; i++) {
+            fd = try_connect_path(cands[i]);
+        }
     }
     if (fd < 0) {
         pthread_mutex_unlock(&g_conn_mtx);
@@ -411,10 +549,10 @@ static bool ensure_connected(void) {
     return true;
 }
 
-/* Perform one NV_BRIDGE_OP_CUDA_CALL via direct shm (fast path) or AF_UNIX (for SCM_RIGHTS FD). */
-static int cuda_rpc(const void *req, uint32_t req_len,
-                    void *resp, uint32_t resp_cap, uint32_t *out_len,
-                    bool need_fd, int *out_fd) {
+/* Raw RPC send without batch-flush check (used by both batch flush and cuda_rpc). */
+static int cuda_rpc_raw(const void *req, uint32_t req_len,
+                        void *resp, uint32_t resp_cap, uint32_t *out_len,
+                        bool need_fd, int *out_fd) {
     if (!ensure_connected()) return -ENOTCONN;
 
     /* Use AF_UNIX when caller needs SCM_RIGHTS FD (cuMemHostAlloc) or direct shm unavailable */
@@ -510,7 +648,150 @@ static int cuda_rpc(const void *req, uint32_t req_len,
 }
 
 /* ============================================================================
- * Per-Thread Context Stack, Host CMA Table & Function Parameter Cache
+ * Host Async Command Batching (NV_CUDA_OP_BATCH_ASYNC)
+ * ============================================================================ */
+static pthread_mutex_t   g_batch_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_batch_cmds = 0;
+static uint32_t          g_batch_bytes = 0;
+static uint64_t          g_batch_first_ctx = 0;
+static CUresult          g_batch_sticky_err = CUDA_SUCCESS;
+static uint8_t           g_batch_buf[sizeof(struct nv_cu_batch_req) + NV_CUDA_BATCH_MAX_BYTES + 64U];
+
+static bool batch_is_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v != 0;
+    const char *e = getenv("NVGPU_CUDA_BATCH");
+    v = (e && (strcmp(e, "0") == 0 || strcasecmp(e, "false") == 0)) ? 0 : 1;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v != 0;
+}
+
+static bool sem_pool_is_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v != 0;
+    const char *e = getenv("NVGPU_CUDA_NO_SEM_POOL");
+    v = (e && strcmp(e, "1") == 0) ? 0 : 1;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v != 0;
+}
+
+static CUresult cuda_batch_flush_locked(void) {
+    uint32_t ncmds = __atomic_load_n(&g_batch_cmds, __ATOMIC_RELAXED);
+    if (ncmds == 0) return CUDA_SUCCESS;
+
+    struct nv_cu_batch_req hdr = {
+        .hdr = { .fn = NV_CUDA_OP_BATCH_ASYNC, .flags = 0, .ctx_id = g_batch_first_ctx },
+        .num_cmds = ncmds,
+        .payload_bytes = g_batch_bytes,
+    };
+    memcpy(g_batch_buf, &hdr, sizeof(hdr));
+    uint32_t total_len = (uint32_t)sizeof(hdr) + g_batch_bytes;
+
+    g_batch_bytes = 0;
+    g_batch_first_ctx = 0;
+    __atomic_store_n(&g_batch_cmds, 0U, __ATOMIC_RELEASE);
+
+    struct nv_cu_u64_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    int rc = cuda_rpc_raw(g_batch_buf, total_len, &resp, sizeof(resp), &rlen, false, NULL);
+    __atomic_fetch_add(&g_stat_batch_flushes, 1ULL, __ATOMIC_RELAXED);
+
+    CUresult res = (rc == 0 && rlen >= sizeof(struct nv_cuda_resp_hdr))
+                       ? resp.hdr.cu_result : CUDA_ERROR_LAUNCH_FAILED;
+    if (res != CUDA_SUCCESS && g_batch_sticky_err == CUDA_SUCCESS) {
+        g_batch_sticky_err = res;
+    }
+    return res;
+}
+
+static CUresult cuda_batch_flush(void) {
+    if (__atomic_load_n(&g_batch_cmds, __ATOMIC_ACQUIRE) == 0) return CUDA_SUCCESS;
+    pthread_mutex_lock(&g_batch_mtx);
+    CUresult r = cuda_batch_flush_locked();
+    pthread_mutex_unlock(&g_batch_mtx);
+    return r;
+}
+
+/* Queue one command (or two iovec segments: header + optional inline data) into the host batch. */
+static CUresult cuda_batch_enqueue_2(uint64_t ctx_id,
+                                     const void *part1, uint32_t len1,
+                                     const void *part2, uint32_t len2) {
+    uint32_t cmd_len = len1 + len2;
+    uint32_t aligned = (cmd_len + 7U) & ~7U;
+    uint32_t rec_sz = (uint32_t)sizeof(struct nv_cu_batch_cmd_hdr) + aligned;
+
+    if (!batch_is_enabled() || rec_sz > NV_CUDA_BATCH_MAX_BYTES) {
+        /* Fallback to immediate single RPC */
+        CUresult fr = cuda_batch_flush();
+        if (fr != CUDA_SUCCESS) return fr;
+        uint8_t stack_buf[8192];
+        uint8_t *pkt = (cmd_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(cmd_len);
+        if (!pkt) return CUDA_ERROR_OUT_OF_MEMORY;
+        memcpy(pkt, part1, len1);
+        if (len2 > 0 && part2) memcpy(pkt + len1, part2, len2);
+        struct nv_cu_u64_resp resp;
+        memset(&resp, 0, sizeof(resp));
+        uint32_t rlen = 0;
+        int rc = cuda_rpc_raw(pkt, cmd_len, &resp, sizeof(resp), &rlen, false, NULL);
+        if (pkt != stack_buf) free(pkt);
+        if (rc != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) return CUDA_ERROR_UNKNOWN;
+        return resp.hdr.cu_result;
+    }
+
+    pthread_mutex_lock(&g_batch_mtx);
+    if (g_batch_cmds >= NV_CUDA_BATCH_MAX_CMDS ||
+        g_batch_bytes + rec_sz > NV_CUDA_BATCH_MAX_BYTES) {
+        CUresult fr = cuda_batch_flush_locked();
+        if (fr != CUDA_SUCCESS) {
+            pthread_mutex_unlock(&g_batch_mtx);
+            return fr;
+        }
+    }
+    if (g_batch_cmds == 0) g_batch_first_ctx = ctx_id;
+
+    uint8_t *dst = g_batch_buf + sizeof(struct nv_cu_batch_req) + g_batch_bytes;
+    struct nv_cu_batch_cmd_hdr chdr = { .cmd_len = cmd_len, ._pad = 0 };
+    memcpy(dst, &chdr, sizeof(chdr));
+    dst += sizeof(chdr);
+    memcpy(dst, part1, len1);
+    if (len2 > 0 && part2) memcpy(dst + len1, part2, len2);
+    if (aligned > cmd_len) memset(dst + cmd_len, 0, aligned - cmd_len);
+
+    g_batch_bytes += rec_sz;
+    __atomic_store_n(&g_batch_cmds, g_batch_cmds + 1U, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_stat_batched_ops, 1ULL, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_batch_mtx);
+    return CUDA_SUCCESS;
+}
+
+/* Perform one NV_BRIDGE_OP_CUDA_CALL after flushing any queued async batch in program order. */
+static int cuda_rpc(const void *req, uint32_t req_len,
+                    void *resp, uint32_t resp_cap, uint32_t *out_len,
+                    bool need_fd, int *out_fd) {
+    if (__atomic_load_n(&g_batch_cmds, __ATOMIC_ACQUIRE) > 0) {
+        (void)cuda_batch_flush();
+    }
+    return cuda_rpc_raw(req, req_len, resp, resp_cap, out_len, need_fd, out_fd);
+}
+
+/* Exported diagnostic helpers for test harnesses */
+CUAPI CUresult nvgpu_cuda_flush_batch(void) {
+    return cuda_batch_flush();
+}
+
+CUAPI void nvgpu_cuda_get_stats(uint64_t *out_batch_flushes,
+                                uint64_t *out_batched_ops,
+                                uint64_t *out_zero_ipc_queries) {
+    if (out_batch_flushes) *out_batch_flushes = __atomic_load_n(&g_stat_batch_flushes, __ATOMIC_RELAXED);
+    if (out_batched_ops) *out_batched_ops = __atomic_load_n(&g_stat_batched_ops, __ATOMIC_RELAXED);
+    if (out_zero_ipc_queries) *out_zero_ipc_queries = __atomic_load_n(&g_stat_zero_ipc_queries, __ATOMIC_RELAXED);
+}
+
+/* ============================================================================
+ * Per-Thread Context Stack, Host CMA Table, Function Cache & Event Table
  * ============================================================================ */
 typedef struct ctx_frame {
     CUcontext ctx;
@@ -575,11 +856,6 @@ typedef struct {
     struct nv_cu_param_desc params[NV_CUDA_MAX_PARAMS];
 } local_func_t;
 
-#define MAX_LOCAL_CTXS   64
-#define MAX_LOCAL_HOSTS  256
-#define MAX_LOCAL_FUNCS  1024
-#define MAX_LOCAL_LINKS  32
-
 typedef struct {
     bool        in_use;
     CUlinkState ls;
@@ -587,11 +863,26 @@ typedef struct {
     size_t      cubin_sz;
 } local_link_t;
 
+typedef struct {
+    bool     in_use;
+    CUevent  ev;
+    uint32_t sem_slot;
+    uint32_t spin_cnt;
+    uint64_t host_ticket;
+} local_event_t;
+
+#define MAX_LOCAL_CTXS   64
+#define MAX_LOCAL_HOSTS  256
+#define MAX_LOCAL_FUNCS  1024
+#define MAX_LOCAL_LINKS  32
+#define MAX_LOCAL_EVENTS 2048
+
 static pthread_mutex_t g_state_mtx = PTHREAD_MUTEX_INITIALIZER;
 static local_ctx_t     g_ctxs[MAX_LOCAL_CTXS];
 static local_host_t    g_hosts[MAX_LOCAL_HOSTS];
 static local_func_t    g_funcs[MAX_LOCAL_FUNCS];
 static local_link_t    g_links[MAX_LOCAL_LINKS];
+static local_event_t   g_events[MAX_LOCAL_EVENTS];
 
 static local_host_t *find_host_ptr_locked(const void *ptr, uint64_t *out_off) {
     uintptr_t p = (uintptr_t)ptr;
@@ -609,6 +900,13 @@ static local_host_t *find_host_ptr_locked(const void *ptr, uint64_t *out_off) {
 static local_func_t *find_func_locked(CUfunction fn) {
     for (int i = 0; i < MAX_LOCAL_FUNCS; i++) {
         if (g_funcs[i].in_use && g_funcs[i].fn == fn) return &g_funcs[i];
+    }
+    return NULL;
+}
+
+static local_event_t *find_event_locked(CUevent ev) {
+    for (int i = 0; i < MAX_LOCAL_EVENTS; i++) {
+        if (g_events[i].in_use && g_events[i].ev == ev) return &g_events[i];
     }
     return NULL;
 }
@@ -631,6 +929,12 @@ static CUresult rpc_u64(uint32_t fn, CUcontext ctx,
     }
     if (out) *out = resp;
     return resp.hdr.cu_result;
+}
+
+static CUresult consume_sticky_or(CUresult r) {
+    if (r != CUDA_SUCCESS) return r;
+    CUresult st = __atomic_exchange_n(&g_batch_sticky_err, CUDA_SUCCESS, __ATOMIC_ACQ_REL);
+    return st;
 }
 
 static CUresult require_init(void) {
@@ -656,12 +960,14 @@ CUAPI CUresult cuGetErrorName(CUresult error, const char **pStr) {
     case CUDA_ERROR_INVALID_VALUE:    *pStr = "CUDA_ERROR_INVALID_VALUE"; return CUDA_SUCCESS;
     case CUDA_ERROR_OUT_OF_MEMORY:    *pStr = "CUDA_ERROR_OUT_OF_MEMORY"; return CUDA_SUCCESS;
     case CUDA_ERROR_NOT_INITIALIZED:  *pStr = "CUDA_ERROR_NOT_INITIALIZED"; return CUDA_SUCCESS;
+    case CUDA_ERROR_DEINITIALIZED:    *pStr = "CUDA_ERROR_DEINITIALIZED"; return CUDA_SUCCESS;
     case CUDA_ERROR_NO_DEVICE:        *pStr = "CUDA_ERROR_NO_DEVICE"; return CUDA_SUCCESS;
     case CUDA_ERROR_INVALID_DEVICE:   *pStr = "CUDA_ERROR_INVALID_DEVICE"; return CUDA_SUCCESS;
     case CUDA_ERROR_INVALID_IMAGE:    *pStr = "CUDA_ERROR_INVALID_IMAGE"; return CUDA_SUCCESS;
     case CUDA_ERROR_INVALID_CONTEXT:  *pStr = "CUDA_ERROR_INVALID_CONTEXT"; return CUDA_SUCCESS;
     case CUDA_ERROR_NO_BINARY_FOR_GPU:*pStr = "CUDA_ERROR_NO_BINARY_FOR_GPU"; return CUDA_SUCCESS;
     case CUDA_ERROR_FILE_NOT_FOUND:   *pStr = "CUDA_ERROR_FILE_NOT_FOUND"; return CUDA_SUCCESS;
+    case CUDA_ERROR_INVALID_HANDLE:   *pStr = "CUDA_ERROR_INVALID_HANDLE"; return CUDA_SUCCESS;
     case CUDA_ERROR_NOT_FOUND:        *pStr = "CUDA_ERROR_NOT_FOUND"; return CUDA_SUCCESS;
     case CUDA_ERROR_NOT_READY:        *pStr = "CUDA_ERROR_NOT_READY"; return CUDA_SUCCESS;
     case CUDA_ERROR_LAUNCH_FAILED:    *pStr = "CUDA_ERROR_LAUNCH_FAILED"; return CUDA_SUCCESS;
@@ -874,6 +1180,7 @@ CUAPI CUresult cuCtxDestroy_v2(CUcontext ctx) {
     if (!ctx) return CUDA_ERROR_INVALID_CONTEXT;
     CUresult r = require_init();
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     r = rpc_u64(NV_CU_CTX_DESTROY, NULL, (uint64_t)(uintptr_t)ctx, 0, 0, 0, 0, 0, NULL);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&g_state_mtx);
@@ -953,7 +1260,10 @@ CUAPI CUresult cuCtxSynchronize(void) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_CTX_SYNC, c, 0, 0, 0, 0, 0, 0, NULL);
+    CUresult fr = cuda_batch_flush();
+    r = rpc_u64(NV_CU_CTX_SYNC, c, 0, 0, 0, 0, 0, 0, NULL);
+    if (fr != CUDA_SUCCESS && r == CUDA_SUCCESS) r = fr;
+    return consume_sticky_or(r);
 }
 
 CUAPI CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
@@ -1047,6 +1357,7 @@ CUAPI CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
 CUAPI CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
     CUresult r = require_init();
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     r = rpc_u64(NV_CU_PRIMARY_CTX_RELEASE, NULL, (uint64_t)(int64_t)dev, 0, 0, 0, 0, 0, NULL);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&g_state_mtx);
@@ -1066,6 +1377,7 @@ CUAPI CUresult cuDevicePrimaryCtxRelease(CUdevice dev) { return cuDevicePrimaryC
 CUAPI CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     CUresult r = require_init();
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     r = rpc_u64(NV_CU_PRIMARY_CTX_RESET, NULL, (uint64_t)(int64_t)dev, 0, 0, 0, 0, 0, NULL);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&g_state_mtx);
@@ -1105,7 +1417,7 @@ CUAPI CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
 }
 
 /* ============================================================================
- * Device Memory, Pointers & Zero-Copy CMA Host Memory
+ * Device Memory, Pointers, Managed Memory (UVM) & Zero-Copy CMA Host Memory
  * ============================================================================ */
 CUAPI CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     if (!dptr || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
@@ -1142,6 +1454,7 @@ CUAPI CUresult cuMemFree_v2(CUdeviceptr dptr) {
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
     if (!dptr) return CUDA_SUCCESS;
+    (void)cuda_batch_flush();
     return rpc_u64(NV_CU_MEM_FREE, c, dptr, 0, 0, 0, 0, 0, NULL);
 }
 
@@ -1191,6 +1504,10 @@ CUAPI CUresult cuPointerGetAttribute(void *data, int attribute, CUdeviceptr ptr)
     CUdeviceptr devp = lh ? (lh->dev_ptr + hoff) : 0;
     pthread_mutex_unlock(&g_state_mtx);
     if (lh) {
+        if (attribute == 1 /* CU_POINTER_ATTRIBUTE_CONTEXT */) {
+            *(CUcontext *)data = c;
+            return CUDA_SUCCESS;
+        }
         if (attribute == 2 /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */) {
             *(unsigned int *)data = 1; /* CU_MEMORYTYPE_HOST */
             return CUDA_SUCCESS;
@@ -1203,22 +1520,33 @@ CUAPI CUresult cuPointerGetAttribute(void *data, int attribute, CUdeviceptr ptr)
             *(void **)data = (void *)(uintptr_t)ptr;
             return CUDA_SUCCESS;
         }
+        if (attribute == 8 /* CU_POINTER_ATTRIBUTE_IS_MANAGED */) {
+            *(unsigned int *)data = 0;
+            return CUDA_SUCCESS;
+        }
     }
     struct nv_cu_u64_resp resp;
     r = rpc_u64(NV_CU_POINTER_GET_ATTRIBUTE, c, (uint64_t)(int64_t)attribute, ptr, 0, 0, 0, 0, &resp);
     if (r == CUDA_SUCCESS) {
-        if (attribute == 2 || attribute == 6 || attribute == 7 || attribute == 9) {
-            *(unsigned int *)data = (unsigned int)resp.r0;
-        } else {
-            *(uint64_t *)data = resp.r0;
+        uint8_t raw[16];
+        memcpy(raw, &resp.r0, 8);
+        memcpy(raw + 8, &resp.r1, 8);
+        uint32_t wlen = (uint32_t)resp.r2;
+        if (wlen == 0 || wlen > 16U) {
+            wlen = (attribute == 2 || attribute == 8 || attribute == 9) ? 4U : 8U;
         }
+        memcpy(data, raw, wlen);
     }
     return r;
 }
 
 CUAPI CUresult cuPointerGetAttributes(unsigned int numAttributes, int *attributes,
                                       void **data, CUdeviceptr ptr) {
+    if (numAttributes == 0) return CUDA_SUCCESS;
     if (!attributes || !data) return CUDA_ERROR_INVALID_VALUE;
+    for (unsigned int i = 0; i < numAttributes; i++) {
+        if (!data[i]) return CUDA_ERROR_INVALID_VALUE;
+    }
     for (unsigned int i = 0; i < numAttributes; i++) {
         CUresult r = cuPointerGetAttribute(data[i], attributes[i], ptr);
         if (r != CUDA_SUCCESS) return r;
@@ -1238,19 +1566,51 @@ CUAPI CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize, unsigned in
 }
 
 CUAPI CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count, CUdevice dstDevice, CUstream hStream) {
+    if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_MEM_PREFETCH_ASYNC, c, devPtr, count, (uint64_t)(int64_t)dstDevice,
-                   (uint64_t)(uintptr_t)hStream, 0, 0, NULL);
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_MEM_PREFETCH_ASYNC, 0, (uint64_t)(uintptr_t)c },
+        .a0 = devPtr, .a1 = count, .a2 = (uint64_t)(int64_t)dstDevice,
+        .a3 = (uint64_t)(uintptr_t)hStream,
+    };
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &req, sizeof(req), NULL, 0);
+}
+
+CUAPI CUresult cuMemPrefetchAsync_v2(CUdeviceptr dptr, size_t count, CUmemLocation location,
+                                     unsigned int flags, CUstream hStream) {
+    if (!dptr || count == 0) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_MEM_PREFETCH_ASYNC_V2, 0, (uint64_t)(uintptr_t)c },
+        .a0 = dptr, .a1 = count,
+        .a2 = (uint64_t)(int64_t)location.type,
+        .a3 = (uint64_t)(int64_t)location.id,
+        .a4 = flags,
+        .a5 = (uint64_t)(uintptr_t)hStream,
+    };
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &req, sizeof(req), NULL, 0);
 }
 
 CUAPI CUresult cuMemAdvise(CUdeviceptr devPtr, size_t count, int advice, CUdevice device) {
+    if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
     return rpc_u64(NV_CU_MEM_ADVISE, c, devPtr, count, (uint64_t)(int64_t)advice,
                    (uint64_t)(int64_t)device, 0, 0, NULL);
+}
+
+CUAPI CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count, int advice, CUmemLocation location) {
+    if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    return rpc_u64(NV_CU_MEM_ADVISE_V2, c, devPtr, count, (uint64_t)(int64_t)advice,
+                   (uint64_t)(int64_t)location.type, (uint64_t)(int64_t)location.id, 0, NULL);
 }
 
 CUAPI CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int Flags) {
@@ -1329,6 +1689,7 @@ CUAPI CUresult cuMemFreeHost(void *p) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     pthread_mutex_lock(&g_state_mtx);
     uint64_t hid = 0, asz = 0;
     void *va = NULL;
@@ -1379,7 +1740,7 @@ CUAPI CUresult cuMemHostGetFlags(unsigned int *pFlags, void *p) {
 }
 
 /* ============================================================================
- * Memory Transfers & Memsets (zero-copy CMA fast path + automatic chunking)
+ * 1D, 2D & 3D Memory Transfers & Memsets (with Async Batching + Sub-Tiling)
  * ============================================================================ */
 static CUresult do_memcpy_h2d(CUdeviceptr dst, const void *src, size_t bytes,
                               CUstream stream, bool is_async) {
@@ -1405,11 +1766,23 @@ static CUresult do_memcpy_h2d(CUdeviceptr dst, const void *src, size_t bytes,
             .dst = dst, .src = hid, .host_off = off, .size = bytes,
             .stream_id = (uint64_t)(uintptr_t)stream,
         };
+        if (is_async) {
+            return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &mr, sizeof(mr), NULL, 0);
+        }
         struct nv_cu_u64_resp resp;
         uint32_t rlen = 0;
         if (cuda_rpc(&mr, sizeof(mr), &resp, sizeof(resp), &rlen, false, NULL) != 0)
             return CUDA_ERROR_UNKNOWN;
         return resp.hdr.cu_result;
+    }
+
+    if (is_async && bytes <= NV_CUDA_BATCH_INLINE_H2D_MAX) {
+        struct nv_cu_memcpy_req mr = {
+            .hdr = { NV_CU_MEMCPY_H2D, NV_CU_COPY_FLAG_ASYNC, (uint64_t)(uintptr_t)c },
+            .dst = dst, .src = 0, .host_off = 0, .size = bytes,
+            .stream_id = (uint64_t)(uintptr_t)stream,
+        };
+        return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &mr, sizeof(mr), src, (uint32_t)bytes);
     }
 
     size_t done = 0;
@@ -1466,7 +1839,7 @@ static CUresult do_memcpy_d2h(void *dst, CUdeviceptr src, size_t bytes,
         uint32_t rlen = 0;
         if (cuda_rpc(&mr, sizeof(mr), &resp, sizeof(resp), &rlen, false, NULL) != 0)
             return CUDA_ERROR_UNKNOWN;
-        return resp.hdr.cu_result;
+        return consume_sticky_or(resp.hdr.cu_result);
     }
 
     size_t done = 0;
@@ -1497,7 +1870,7 @@ static CUresult do_memcpy_d2h(void *dst, CUdeviceptr src, size_t bytes,
         if (rh.cu_result != CUDA_SUCCESS) return rh.cu_result;
         done += chunk;
     }
-    return CUDA_SUCCESS;
+    return consume_sticky_or(CUDA_SUCCESS);
 }
 
 CUAPI CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t bytes) {
@@ -1527,6 +1900,7 @@ CUAPI CUresult cuMemcpyDtoHAsync(void *dst, CUdeviceptr src, size_t bytes, CUstr
 }
 
 CUAPI CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dst, CUdeviceptr src, size_t bytes, CUstream s) {
+    if (bytes == 0) return CUDA_SUCCESS;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
@@ -1534,16 +1908,13 @@ CUAPI CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dst, CUdeviceptr src, size_t byt
         .hdr = { NV_CU_MEMCPY_D2D, NV_CU_COPY_FLAG_ASYNC, (uint64_t)(uintptr_t)c },
         .dst = dst, .src = src, .size = bytes, .stream_id = (uint64_t)(uintptr_t)s,
     };
-    struct nv_cu_u64_resp resp;
-    uint32_t rlen = 0;
-    if (cuda_rpc(&mr, sizeof(mr), &resp, sizeof(resp), &rlen, false, NULL) != 0)
-        return CUDA_ERROR_UNKNOWN;
-    return resp.hdr.cu_result;
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &mr, sizeof(mr), NULL, 0);
 }
 CUAPI CUresult cuMemcpyDtoDAsync(CUdeviceptr dst, CUdeviceptr src, size_t bytes, CUstream s) {
     return cuMemcpyDtoDAsync_v2(dst, src, bytes, s);
 }
 CUAPI CUresult cuMemcpyDtoD_v2(CUdeviceptr dst, CUdeviceptr src, size_t bytes) {
+    if (bytes == 0) return CUDA_SUCCESS;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
@@ -1561,6 +1932,334 @@ CUAPI CUresult cuMemcpyDtoD(CUdeviceptr dst, CUdeviceptr src, size_t bytes) {
     return cuMemcpyDtoD_v2(dst, src, bytes);
 }
 
+/* Generic 1D peer/unified cuMemcpy & cuMemcpyAsync */
+CUAPI CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount) {
+    return cuMemcpyDtoD_v2(dst, src, ByteCount);
+}
+CUAPI CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount, CUstream hStream) {
+    return cuMemcpyDtoDAsync_v2(dst, src, ByteCount, hStream);
+}
+
+/* 2D Memory Copy (HOST / CMA / DEVICE / ARRAY, aligned & unaligned, sync & async, row-chunked) */
+static CUresult do_memcpy_2d_tile(CUcontext c, const CUDA_MEMCPY2D *p,
+                                  size_t row_off, size_t rows,
+                                  CUstream stream, bool is_async, bool unaligned) {
+    size_t w = p->WidthInBytes;
+    size_t flat_sz = w * rows;
+    size_t spitch = p->srcPitch ? p->srcPitch : w;
+    size_t dpitch = p->dstPitch ? p->dstPitch : w;
+
+    if (p->srcMemoryType == 1 && p->dstMemoryType == 1) {
+        if (!p->srcHost || !p->dstHost) return CUDA_ERROR_INVALID_VALUE;
+        for (size_t y = 0; y < rows; y++) {
+            const uint8_t *srow = (const uint8_t *)p->srcHost + (p->srcY + row_off + y) * spitch + p->srcXInBytes;
+            uint8_t *drow = (uint8_t *)p->dstHost + (p->dstY + row_off + y) * dpitch + p->dstXInBytes;
+            memcpy(drow, srow, w);
+        }
+        return CUDA_SUCCESS;
+    }
+
+    struct nv_cu_memcpy2d_req m2;
+    memset(&m2, 0, sizeof(m2));
+    m2.hdr.fn = unaligned ? NV_CU_MEMCPY_2D_UNALIGNED : NV_CU_MEMCPY_2D;
+    m2.hdr.flags = is_async ? NV_CU_COPY_FLAG_ASYNC : 0U;
+    m2.hdr.ctx_id = (uint64_t)(uintptr_t)c;
+    m2.src_mem_type = (uint32_t)p->srcMemoryType;
+    m2.dst_mem_type = (uint32_t)p->dstMemoryType;
+    m2.src_x_bytes = p->srcXInBytes;
+    m2.src_y = p->srcY + row_off;
+    m2.dst_x_bytes = p->dstXInBytes;
+    m2.dst_y = p->dstY + row_off;
+    m2.src_pitch = p->srcPitch;
+    m2.dst_pitch = p->dstPitch;
+    m2.width_bytes = w;
+    m2.height = rows;
+    m2.stream_id = (uint64_t)(uintptr_t)stream;
+
+    if (p->srcMemoryType == 3) {
+        if (!p->srcArray) return CUDA_ERROR_INVALID_VALUE;
+        m2.src_ptr = (uint64_t)(uintptr_t)p->srcArray;
+    } else if (p->srcMemoryType == 2 || p->srcMemoryType == 4) {
+        m2.src_ptr = p->srcDevice;
+    } else if (p->srcMemoryType == 1) {
+        if (!p->srcHost) return CUDA_ERROR_INVALID_VALUE;
+    } else {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    if (p->dstMemoryType == 3) {
+        if (!p->dstArray) return CUDA_ERROR_INVALID_VALUE;
+        m2.dst_ptr = (uint64_t)(uintptr_t)p->dstArray;
+    } else if (p->dstMemoryType == 2 || p->dstMemoryType == 4) {
+        m2.dst_ptr = p->dstDevice;
+    } else if (p->dstMemoryType == 1) {
+        if (!p->dstHost) return CUDA_ERROR_INVALID_VALUE;
+    } else {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    /* Pack inline HOST src if needed */
+    uint8_t *req_pkt = NULL;
+    uint32_t req_len = (uint32_t)sizeof(m2);
+    if (p->srcMemoryType == 1) {
+        req_len = (uint32_t)(sizeof(m2) + flat_sz);
+        req_pkt = (uint8_t *)malloc(req_len);
+        if (!req_pkt) return CUDA_ERROR_OUT_OF_MEMORY;
+        m2.src_x_bytes = 0;
+        m2.src_y = 0;
+        m2.src_pitch = w;
+        memcpy(req_pkt, &m2, sizeof(m2));
+        uint8_t *pay = req_pkt + sizeof(m2);
+        for (size_t y = 0; y < rows; y++) {
+            const uint8_t *srow = (const uint8_t *)p->srcHost + (p->srcY + row_off + y) * spitch + p->srcXInBytes;
+            memcpy(pay + y * w, srow, w);
+        }
+    }
+
+    if (p->dstMemoryType == 1) {
+        size_t rcap = sizeof(struct nv_cuda_resp_hdr) + flat_sz;
+        uint8_t *rbuf = (uint8_t *)malloc(rcap);
+        if (!rbuf) { free(req_pkt); return CUDA_ERROR_OUT_OF_MEMORY; }
+        uint32_t rlen = 0;
+        int rc = cuda_rpc(req_pkt ? (const void *)req_pkt : (const void *)&m2, req_len,
+                          rbuf, (uint32_t)rcap, &rlen, false, NULL);
+        free(req_pkt);
+        if (rc != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) { free(rbuf); return CUDA_ERROR_UNKNOWN; }
+        struct nv_cuda_resp_hdr rh;
+        memcpy(&rh, rbuf, sizeof(rh));
+        if (rh.cu_result == CUDA_SUCCESS && rlen >= sizeof(rh) + flat_sz) {
+            const uint8_t *src_pay = rbuf + sizeof(rh);
+            for (size_t y = 0; y < rows; y++) {
+                uint8_t *drow = (uint8_t *)p->dstHost + (p->dstY + row_off + y) * dpitch + p->dstXInBytes;
+                memcpy(drow, src_pay + y * w, w);
+            }
+        }
+        free(rbuf);
+        return rh.cu_result;
+    }
+
+    struct nv_cu_u64_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    int rc = cuda_rpc(req_pkt ? (const void *)req_pkt : (const void *)&m2, req_len,
+                      &resp, sizeof(resp), &rlen, false, NULL);
+    free(req_pkt);
+    if (rc != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) return CUDA_ERROR_UNKNOWN;
+    return resp.hdr.cu_result;
+}
+
+static CUresult do_memcpy_2d(const CUDA_MEMCPY2D *pCopy, CUstream stream, bool is_async, bool unaligned) {
+    if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
+    if (pCopy->WidthInBytes == 0 || pCopy->Height == 0) return CUDA_SUCCESS;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+
+    bool has_host = (pCopy->srcMemoryType == 1 || pCopy->dstMemoryType == 1) &&
+                    !(pCopy->srcMemoryType == 1 && pCopy->dstMemoryType == 1);
+    if (has_host && pCopy->WidthInBytes > NV_CUDA_MAX_INLINE_COPY) return CUDA_ERROR_INVALID_VALUE;
+
+    size_t max_rows = has_host ? (NV_CUDA_MAX_INLINE_COPY / pCopy->WidthInBytes) : pCopy->Height;
+    if (max_rows == 0) max_rows = 1;
+
+    size_t row_off = 0;
+    while (row_off < pCopy->Height) {
+        size_t rows = pCopy->Height - row_off;
+        if (rows > max_rows) rows = max_rows;
+        r = do_memcpy_2d_tile(c, pCopy, row_off, rows, stream, is_async, unaligned);
+        if (r != CUDA_SUCCESS) return r;
+        row_off += rows;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUAPI CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D *pCopy) {
+    return do_memcpy_2d(pCopy, NULL, false, false);
+}
+CUAPI CUresult cuMemcpy2D(const CUDA_MEMCPY2D *pCopy) {
+    return do_memcpy_2d(pCopy, NULL, false, false);
+}
+CUAPI CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *pCopy) {
+    return do_memcpy_2d(pCopy, NULL, false, true);
+}
+CUAPI CUresult cuMemcpy2DUnaligned(const CUDA_MEMCPY2D *pCopy) {
+    return do_memcpy_2d(pCopy, NULL, false, true);
+}
+CUAPI CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
+    return do_memcpy_2d(pCopy, hStream, true, false);
+}
+CUAPI CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
+    return do_memcpy_2d(pCopy, hStream, true, false);
+}
+
+/* 3D Memory Copy (HOST / DEVICE / 3D ARRAY, sync & async, slice-chunked) */
+static CUresult do_memcpy_3d_slices(CUcontext c, const CUDA_MEMCPY3D *p,
+                                    size_t z_off, size_t z_cnt,
+                                    CUstream stream, bool is_async) {
+    size_t w = p->WidthInBytes;
+    size_t h = p->Height;
+    size_t flat_sz = w * h * z_cnt;
+    size_t spitch = p->srcPitch ? p->srcPitch : w;
+    size_t sheight = p->srcHeight ? p->srcHeight : h;
+    size_t dpitch = p->dstPitch ? p->dstPitch : w;
+    size_t dheight = p->dstHeight ? p->dstHeight : h;
+
+    if (p->srcMemoryType == 1 && p->dstMemoryType == 1) {
+        if (!p->srcHost || !p->dstHost) return CUDA_ERROR_INVALID_VALUE;
+        for (size_t z = 0; z < z_cnt; z++) {
+            for (size_t y = 0; y < h; y++) {
+                const uint8_t *srow = (const uint8_t *)p->srcHost +
+                    ((p->srcZ + z_off + z) * sheight + (p->srcY + y)) * spitch + p->srcXInBytes;
+                uint8_t *drow = (uint8_t *)p->dstHost +
+                    ((p->dstZ + z_off + z) * dheight + (p->dstY + y)) * dpitch + p->dstXInBytes;
+                memcpy(drow, srow, w);
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    struct nv_cu_memcpy3d_req m3;
+    memset(&m3, 0, sizeof(m3));
+    m3.hdr.fn = NV_CU_MEMCPY_3D;
+    m3.hdr.flags = is_async ? NV_CU_COPY_FLAG_ASYNC : 0U;
+    m3.hdr.ctx_id = (uint64_t)(uintptr_t)c;
+    m3.src_mem_type = (uint32_t)p->srcMemoryType;
+    m3.dst_mem_type = (uint32_t)p->dstMemoryType;
+    m3.src_x_bytes = p->srcXInBytes;
+    m3.src_y = p->srcY;
+    m3.src_z = p->srcZ + z_off;
+    m3.src_lod = p->srcLOD;
+    m3.dst_x_bytes = p->dstXInBytes;
+    m3.dst_y = p->dstY;
+    m3.dst_z = p->dstZ + z_off;
+    m3.dst_lod = p->dstLOD;
+    m3.src_pitch = p->srcPitch;
+    m3.src_height = p->srcHeight;
+    m3.dst_pitch = p->dstPitch;
+    m3.dst_height = p->dstHeight;
+    m3.width_bytes = w;
+    m3.height = h;
+    m3.depth = z_cnt;
+    m3.stream_id = (uint64_t)(uintptr_t)stream;
+
+    if (p->srcMemoryType == 3) {
+        if (!p->srcArray) return CUDA_ERROR_INVALID_VALUE;
+        m3.src_ptr = (uint64_t)(uintptr_t)p->srcArray;
+    } else if (p->srcMemoryType == 2 || p->srcMemoryType == 4) {
+        m3.src_ptr = p->srcDevice;
+    } else if (p->srcMemoryType == 1) {
+        if (!p->srcHost) return CUDA_ERROR_INVALID_VALUE;
+    } else {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    if (p->dstMemoryType == 3) {
+        if (!p->dstArray) return CUDA_ERROR_INVALID_VALUE;
+        m3.dst_ptr = (uint64_t)(uintptr_t)p->dstArray;
+    } else if (p->dstMemoryType == 2 || p->dstMemoryType == 4) {
+        m3.dst_ptr = p->dstDevice;
+    } else if (p->dstMemoryType == 1) {
+        if (!p->dstHost) return CUDA_ERROR_INVALID_VALUE;
+    } else {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    uint8_t *req_pkt = NULL;
+    uint32_t req_len = (uint32_t)sizeof(m3);
+    if (p->srcMemoryType == 1) {
+        req_len = (uint32_t)(sizeof(m3) + flat_sz);
+        req_pkt = (uint8_t *)malloc(req_len);
+        if (!req_pkt) return CUDA_ERROR_OUT_OF_MEMORY;
+        m3.src_x_bytes = 0;
+        m3.src_y = 0;
+        m3.src_z = 0;
+        m3.src_pitch = w;
+        m3.src_height = h;
+        memcpy(req_pkt, &m3, sizeof(m3));
+        uint8_t *pay = req_pkt + sizeof(m3);
+        for (size_t z = 0; z < z_cnt; z++) {
+            for (size_t y = 0; y < h; y++) {
+                const uint8_t *srow = (const uint8_t *)p->srcHost +
+                    ((p->srcZ + z_off + z) * sheight + (p->srcY + y)) * spitch + p->srcXInBytes;
+                memcpy(pay + (z * h + y) * w, srow, w);
+            }
+        }
+    }
+
+    if (p->dstMemoryType == 1) {
+        size_t rcap = sizeof(struct nv_cuda_resp_hdr) + flat_sz;
+        uint8_t *rbuf = (uint8_t *)malloc(rcap);
+        if (!rbuf) { free(req_pkt); return CUDA_ERROR_OUT_OF_MEMORY; }
+        uint32_t rlen = 0;
+        int rc = cuda_rpc(req_pkt ? (const void *)req_pkt : (const void *)&m3, req_len,
+                          rbuf, (uint32_t)rcap, &rlen, false, NULL);
+        free(req_pkt);
+        if (rc != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) { free(rbuf); return CUDA_ERROR_UNKNOWN; }
+        struct nv_cuda_resp_hdr rh;
+        memcpy(&rh, rbuf, sizeof(rh));
+        if (rh.cu_result == CUDA_SUCCESS && rlen >= sizeof(rh) + flat_sz) {
+            const uint8_t *src_pay = rbuf + sizeof(rh);
+            for (size_t z = 0; z < z_cnt; z++) {
+                for (size_t y = 0; y < h; y++) {
+                    uint8_t *drow = (uint8_t *)p->dstHost +
+                        ((p->dstZ + z_off + z) * dheight + (p->dstY + y)) * dpitch + p->dstXInBytes;
+                    memcpy(drow, src_pay + (z * h + y) * w, w);
+                }
+            }
+        }
+        free(rbuf);
+        return rh.cu_result;
+    }
+
+    struct nv_cu_u64_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    int rc = cuda_rpc(req_pkt ? (const void *)req_pkt : (const void *)&m3, req_len,
+                      &resp, sizeof(resp), &rlen, false, NULL);
+    free(req_pkt);
+    if (rc != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) return CUDA_ERROR_UNKNOWN;
+    return resp.hdr.cu_result;
+}
+
+static CUresult do_memcpy_3d(const CUDA_MEMCPY3D *pCopy, CUstream stream, bool is_async) {
+    if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
+    if (pCopy->WidthInBytes == 0 || pCopy->Height == 0 || pCopy->Depth == 0) return CUDA_SUCCESS;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+
+    bool has_host = (pCopy->srcMemoryType == 1 || pCopy->dstMemoryType == 1) &&
+                    !(pCopy->srcMemoryType == 1 && pCopy->dstMemoryType == 1);
+    size_t slice_sz = pCopy->WidthInBytes * pCopy->Height;
+    if (has_host && slice_sz > NV_CUDA_MAX_INLINE_COPY) return CUDA_ERROR_INVALID_VALUE;
+
+    size_t max_slices = has_host ? (NV_CUDA_MAX_INLINE_COPY / slice_sz) : pCopy->Depth;
+    if (max_slices == 0) max_slices = 1;
+
+    size_t z_off = 0;
+    while (z_off < pCopy->Depth) {
+        size_t z_cnt = pCopy->Depth - z_off;
+        if (z_cnt > max_slices) z_cnt = max_slices;
+        r = do_memcpy_3d_slices(c, pCopy, z_off, z_cnt, stream, is_async);
+        if (r != CUDA_SUCCESS) return r;
+        z_off += z_cnt;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUAPI CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *pCopy) {
+    return do_memcpy_3d(pCopy, NULL, false);
+}
+CUAPI CUresult cuMemcpy3D(const CUDA_MEMCPY3D *pCopy) {
+    return do_memcpy_3d(pCopy, NULL, false);
+}
+CUAPI CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
+    return do_memcpy_3d(pCopy, hStream, true);
+}
+CUAPI CUresult cuMemcpy3DAsync(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
+    return do_memcpy_3d(pCopy, hStream, true);
+}
+
 static CUresult do_memset(uint32_t fn, CUdeviceptr dst, uint32_t val, size_t count,
                           CUstream s, bool is_async) {
     if (count == 0) return CUDA_SUCCESS;
@@ -1572,6 +2271,9 @@ static CUresult do_memset(uint32_t fn, CUdeviceptr dst, uint32_t val, size_t cou
         .dst = dst, .count = count, .stream_id = (uint64_t)(uintptr_t)s,
         .value = val, .is_async = is_async ? 1U : 0U,
     };
+    if (is_async) {
+        return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &mr, sizeof(mr), NULL, 0);
+    }
     struct nv_cu_u64_resp resp;
     uint32_t rlen = 0;
     if (cuda_rpc(&mr, sizeof(mr), &resp, sizeof(resp), &rlen, false, NULL) != 0)
@@ -1602,11 +2304,356 @@ CUAPI CUresult cuMemsetD32Async(CUdeviceptr dst, unsigned int ui, size_t N, CUst
 }
 
 /* ============================================================================
- * Modules, PTX JIT, Fatbinaries, Functions & Linker
+ * CUDA Arrays, Mipmapped Arrays & Bindless Texture Objects (Blender Cycles)
  * ============================================================================ */
+CUAPI CUresult cuArrayCreate_v2(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
+    if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_array_req ar = {
+        .hdr = { NV_CU_ARRAY_CREATE, 0, (uint64_t)(uintptr_t)c },
+        .width = pAllocateArray->Width,
+        .height = pAllocateArray->Height,
+        .format = pAllocateArray->Format,
+        .num_channels = pAllocateArray->NumChannels,
+    };
+    struct nv_cu_u64_resp resp;
+    uint32_t rlen = 0;
+    if (cuda_rpc(&ar, sizeof(ar), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) *pHandle = (CUarray)(uintptr_t)resp.r0;
+    return resp.hdr.cu_result;
+}
+CUAPI CUresult cuArrayCreate(CUarray *pHandle, const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
+    return cuArrayCreate_v2(pHandle, pAllocateArray);
+}
+
+CUAPI CUresult cuArrayGetDescriptor_v2(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor, CUarray hArray) {
+    if (!pArrayDescriptor || !hArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_ARRAY_GET_DESC, 0, (uint64_t)(uintptr_t)c },
+        .a0 = (uint64_t)(uintptr_t)hArray,
+    };
+    struct nv_cu_array_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) {
+        pArrayDescriptor->Width = (size_t)resp.width;
+        pArrayDescriptor->Height = (size_t)resp.height;
+        pArrayDescriptor->Format = resp.format;
+        pArrayDescriptor->NumChannels = resp.num_channels;
+    }
+    return resp.hdr.cu_result;
+}
+CUAPI CUresult cuArrayGetDescriptor(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor, CUarray hArray) {
+    return cuArrayGetDescriptor_v2(pArrayDescriptor, hArray);
+}
+
+CUAPI CUresult cuArray3DCreate_v2(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
+    if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_array_req ar = {
+        .hdr = { NV_CU_ARRAY3D_CREATE, 0, (uint64_t)(uintptr_t)c },
+        .width = pAllocateArray->Width,
+        .height = pAllocateArray->Height,
+        .depth = pAllocateArray->Depth,
+        .format = pAllocateArray->Format,
+        .num_channels = pAllocateArray->NumChannels,
+        .array_flags = pAllocateArray->Flags,
+    };
+    struct nv_cu_u64_resp resp;
+    uint32_t rlen = 0;
+    if (cuda_rpc(&ar, sizeof(ar), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) *pHandle = (CUarray)(uintptr_t)resp.r0;
+    return resp.hdr.cu_result;
+}
+CUAPI CUresult cuArray3DCreate(CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
+    return cuArray3DCreate_v2(pHandle, pAllocateArray);
+}
+
+CUAPI CUresult cuArray3DGetDescriptor_v2(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor, CUarray hArray) {
+    if (!pArrayDescriptor || !hArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_ARRAY3D_GET_DESC, 0, (uint64_t)(uintptr_t)c },
+        .a0 = (uint64_t)(uintptr_t)hArray,
+    };
+    struct nv_cu_array_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) {
+        pArrayDescriptor->Width = (size_t)resp.width;
+        pArrayDescriptor->Height = (size_t)resp.height;
+        pArrayDescriptor->Depth = (size_t)resp.depth;
+        pArrayDescriptor->Format = resp.format;
+        pArrayDescriptor->NumChannels = resp.num_channels;
+        pArrayDescriptor->Flags = resp.array_flags;
+    }
+    return resp.hdr.cu_result;
+}
+CUAPI CUresult cuArray3DGetDescriptor(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor, CUarray hArray) {
+    return cuArray3DGetDescriptor_v2(pArrayDescriptor, hArray);
+}
+
+CUAPI CUresult cuArrayDestroy(CUarray hArray) {
+    if (!hArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    return rpc_u64(NV_CU_ARRAY_DESTROY, c, (uint64_t)(uintptr_t)hArray, 0, 0, 0, 0, 0, NULL);
+}
+
+CUAPI CUresult cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
+                                      const CUDA_ARRAY3D_DESCRIPTOR *pMipmappedArrayDesc,
+                                      unsigned int numMipmapLevels) {
+    if (!pHandle || !pMipmappedArrayDesc || numMipmapLevels == 0) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_array_req ar = {
+        .hdr = { NV_CU_MIPMAPPED_ARRAY_CREATE, 0, (uint64_t)(uintptr_t)c },
+        .width = pMipmappedArrayDesc->Width,
+        .height = pMipmappedArrayDesc->Height,
+        .depth = pMipmappedArrayDesc->Depth,
+        .format = pMipmappedArrayDesc->Format,
+        .num_channels = pMipmappedArrayDesc->NumChannels,
+        .array_flags = pMipmappedArrayDesc->Flags,
+        .num_mipmap_levels = numMipmapLevels,
+    };
+    struct nv_cu_u64_resp resp;
+    uint32_t rlen = 0;
+    if (cuda_rpc(&ar, sizeof(ar), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) *pHandle = (CUmipmappedArray)(uintptr_t)resp.r0;
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult cuMipmappedArrayGetLevel(CUarray *pLevelArray,
+                                        CUmipmappedArray hMipmappedArray,
+                                        unsigned int level) {
+    if (!pLevelArray || !hMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_resp resp;
+    r = rpc_u64(NV_CU_MIPMAPPED_ARRAY_GET_LEVEL, c, (uint64_t)(uintptr_t)hMipmappedArray,
+                level, 0, 0, 0, 0, &resp);
+    if (r == CUDA_SUCCESS) *pLevelArray = (CUarray)(uintptr_t)resp.r0;
+    return r;
+}
+
+CUAPI CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
+    if (!hMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    return rpc_u64(NV_CU_MIPMAPPED_ARRAY_DESTROY, c, (uint64_t)(uintptr_t)hMipmappedArray, 0, 0, 0, 0, 0, NULL);
+}
+
+CUAPI CUresult cuTexObjectCreate(CUtexObject *pTexObject,
+                                 const CUDA_RESOURCE_DESC *pResDesc,
+                                 const CUDA_TEXTURE_DESC *pTexDesc,
+                                 const CUDA_RESOURCE_VIEW_DESC *pResViewDesc) {
+    if (!pTexObject || !pResDesc || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+
+    struct nv_cu_tex_create_req tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.hdr.fn = NV_CU_TEX_OBJECT_CREATE;
+    tr.hdr.ctx_id = (uint64_t)(uintptr_t)c;
+
+    tr.res.res_type = pResDesc->resType;
+    tr.res.flags = pResDesc->flags;
+    switch (pResDesc->resType) {
+    case 0:
+        tr.res.handle_or_devptr = (uint64_t)(uintptr_t)pResDesc->res.array.hArray;
+        break;
+    case 1:
+        tr.res.handle_or_devptr = (uint64_t)(uintptr_t)pResDesc->res.mipmap.hMipmappedArray;
+        break;
+    case 2:
+        tr.res.handle_or_devptr = pResDesc->res.linear.devPtr;
+        tr.res.format = pResDesc->res.linear.format;
+        tr.res.num_channels = pResDesc->res.linear.numChannels;
+        tr.res.size_or_width = pResDesc->res.linear.sizeInBytes;
+        break;
+    case 3:
+        tr.res.handle_or_devptr = pResDesc->res.pitch2D.devPtr;
+        tr.res.format = pResDesc->res.pitch2D.format;
+        tr.res.num_channels = pResDesc->res.pitch2D.numChannels;
+        tr.res.size_or_width = pResDesc->res.pitch2D.width;
+        tr.res.height = pResDesc->res.pitch2D.height;
+        tr.res.pitch_in_bytes = pResDesc->res.pitch2D.pitchInBytes;
+        break;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    for (int i = 0; i < 3; i++) tr.tex.address_mode[i] = pTexDesc->addressMode[i];
+    tr.tex.filter_mode = pTexDesc->filterMode;
+    tr.tex.flags = pTexDesc->flags;
+    tr.tex.max_anisotropy = pTexDesc->maxAnisotropy;
+    tr.tex.mipmap_filter_mode = pTexDesc->mipmapFilterMode;
+    tr.tex.mipmap_level_bias = pTexDesc->mipmapLevelBias;
+    tr.tex.min_mipmap_level_clamp = pTexDesc->minMipmapLevelClamp;
+    tr.tex.max_mipmap_level_clamp = pTexDesc->maxMipmapLevelClamp;
+    for (int i = 0; i < 4; i++) tr.tex.border_color[i] = pTexDesc->borderColor[i];
+
+    if (pResViewDesc) {
+        tr.view.has_view = 1;
+        tr.view.format = pResViewDesc->format;
+        tr.view.width = pResViewDesc->width;
+        tr.view.height = pResViewDesc->height;
+        tr.view.depth = pResViewDesc->depth;
+        tr.view.first_mipmap_level = pResViewDesc->firstMipmapLevel;
+        tr.view.last_mipmap_level = pResViewDesc->lastMipmapLevel;
+        tr.view.first_layer = pResViewDesc->firstLayer;
+        tr.view.last_layer = pResViewDesc->lastLayer;
+    }
+
+    struct nv_cu_u64_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&tr, sizeof(tr), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) *pTexObject = (CUtexObject)resp.r0;
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult cuTexObjectDestroy(CUtexObject texObject) {
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    return rpc_u64(NV_CU_TEX_OBJECT_DESTROY, c, texObject, 0, 0, 0, 0, 0, NULL);
+}
+
+CUAPI CUresult cuTexObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc, CUtexObject texObject) {
+    if (!pResDesc) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_TEX_OBJECT_GET_RES_DESC, 0, (uint64_t)(uintptr_t)c },
+        .a0 = texObject,
+    };
+    struct nv_cu_tex_query_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) {
+        memset(pResDesc, 0, sizeof(*pResDesc));
+        pResDesc->resType = resp.res.res_type;
+        pResDesc->flags = resp.res.flags;
+        switch (resp.res.res_type) {
+        case 0:
+            pResDesc->res.array.hArray = (CUarray)(uintptr_t)resp.res.handle_or_devptr;
+            break;
+        case 1:
+            pResDesc->res.mipmap.hMipmappedArray = (CUmipmappedArray)(uintptr_t)resp.res.handle_or_devptr;
+            break;
+        case 2:
+            pResDesc->res.linear.devPtr = resp.res.handle_or_devptr;
+            pResDesc->res.linear.format = resp.res.format;
+            pResDesc->res.linear.numChannels = resp.res.num_channels;
+            pResDesc->res.linear.sizeInBytes = (size_t)resp.res.size_or_width;
+            break;
+        case 3:
+            pResDesc->res.pitch2D.devPtr = resp.res.handle_or_devptr;
+            pResDesc->res.pitch2D.format = resp.res.format;
+            pResDesc->res.pitch2D.numChannels = resp.res.num_channels;
+            pResDesc->res.pitch2D.width = (size_t)resp.res.size_or_width;
+            pResDesc->res.pitch2D.height = (size_t)resp.res.height;
+            pResDesc->res.pitch2D.pitchInBytes = (size_t)resp.res.pitch_in_bytes;
+            break;
+        default:
+            break;
+        }
+    }
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult cuTexObjectGetTextureDesc(CUDA_TEXTURE_DESC *pTexDesc, CUtexObject texObject) {
+    if (!pTexDesc) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_TEX_OBJECT_GET_TEX_DESC, 0, (uint64_t)(uintptr_t)c },
+        .a0 = texObject,
+    };
+    struct nv_cu_tex_query_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) {
+        memset(pTexDesc, 0, sizeof(*pTexDesc));
+        for (int i = 0; i < 3; i++) pTexDesc->addressMode[i] = resp.tex.address_mode[i];
+        pTexDesc->filterMode = resp.tex.filter_mode;
+        pTexDesc->flags = resp.tex.flags;
+        pTexDesc->maxAnisotropy = resp.tex.max_anisotropy;
+        pTexDesc->mipmapFilterMode = resp.tex.mipmap_filter_mode;
+        pTexDesc->mipmapLevelBias = resp.tex.mipmap_level_bias;
+        pTexDesc->minMipmapLevelClamp = resp.tex.min_mipmap_level_clamp;
+        pTexDesc->maxMipmapLevelClamp = resp.tex.max_mipmap_level_clamp;
+        for (int i = 0; i < 4; i++) pTexDesc->borderColor[i] = resp.tex.border_color[i];
+    }
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult cuTexObjectGetResourceViewDesc(CUDA_RESOURCE_VIEW_DESC *pResViewDesc, CUtexObject texObject) {
+    if (!pResViewDesc) return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_TEX_OBJECT_GET_VIEW_DESC, 0, (uint64_t)(uintptr_t)c },
+        .a0 = texObject,
+    };
+    struct nv_cu_tex_query_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) {
+        memset(pResViewDesc, 0, sizeof(*pResViewDesc));
+        pResViewDesc->format = resp.view.format;
+        pResViewDesc->width = (size_t)resp.view.width;
+        pResViewDesc->height = (size_t)resp.view.height;
+        pResViewDesc->depth = (size_t)resp.view.depth;
+        pResViewDesc->firstMipmapLevel = resp.view.first_mipmap_level;
+        pResViewDesc->lastMipmapLevel = resp.view.last_mipmap_level;
+        pResViewDesc->firstLayer = resp.view.first_layer;
+        pResViewDesc->lastLayer = resp.view.last_layer;
+    }
+    return resp.hdr.cu_result;
+}
+
+/* ============================================================================
+ * Modules, PTX JIT, Fatbinaries, Functions, Occupancy & Linker
+ * ============================================================================ */
+CUAPI CUresult nvgpu_cuda_pro_stage_blob(const void *data, size_t size, uint64_t *out_blob_id);
+CUAPI CUresult nvgpu_cuda_pro_free_blob(uint64_t blob_id);
+
 static size_t detect_image_size(const void *image) {
     const uint8_t *p = (const uint8_t *)image;
-    const size_t limit = NV_BRIDGE_BIG_SIZE - sizeof(struct nv_cu_mod_load_req) - 64;
+    const size_t limit = NV_CUDA_MAX_STAGE_BLOB_SIZE;
     uint32_t magic = 0;
     memcpy(&magic, p, 4);
 
@@ -1625,21 +2672,27 @@ static size_t detect_image_size(const void *image) {
     }
     if (memcmp(p, "\x7f""ELF", 4) == 0) {
         uint64_t e_shoff = 0;
-        uint16_t e_shentsize = 0, e_shnum = 0;
+        uint16_t e_shentsize = 0, e_shnum16 = 0;
         memcpy(&e_shoff, p + 40, 8);
         memcpy(&e_shentsize, p + 58, 2);
-        memcpy(&e_shnum, p + 60, 2);
-        if (e_shentsize != 64 || !e_shnum || e_shoff > limit ||
-            (uint64_t)e_shnum * e_shentsize > limit - e_shoff) return 0;
-        size_t sz = (size_t)(e_shoff + (uint64_t)e_shentsize * e_shnum);
-        for (uint16_t i = 0; i < e_shnum; i++) {
-            const uint8_t *sh = p + e_shoff + (size_t)i * e_shentsize;
+        memcpy(&e_shnum16, p + 60, 2);
+        if (e_shentsize != 64 || e_shoff < 64 || e_shoff > limit - 64) return 0;
+        uint64_t shnum = e_shnum16;
+        if (shnum == 0) {
+            /* ELF64 extended section numbering: real count lives in Shdr[0].sh_size */
+            memcpy(&shnum, p + e_shoff + 32, 8);
+        }
+        if (shnum == 0 || shnum > (limit - e_shoff) / e_shentsize) return 0;
+        size_t sz = (size_t)(e_shoff + shnum * e_shentsize);
+        for (uint64_t i = 1; i < shnum; i++) {
+            const uint8_t *sh = p + e_shoff + (size_t)(i * e_shentsize);
             uint32_t sh_type = 0;
             uint64_t sh_off = 0, sh_sz = 0;
             memcpy(&sh_type, sh + 4, 4);
             memcpy(&sh_off, sh + 24, 8);
             memcpy(&sh_sz, sh + 32, 8);
-            if (sh_type != 8 && sh_off <= limit && sh_sz <= limit - sh_off && sh_off + sh_sz > sz)
+            if (sh_type != 0 && sh_type != 8 && sh_off <= limit &&
+                sh_sz <= limit - sh_off && sh_off + sh_sz > sz)
                 sz = (size_t)(sh_off + sh_sz);
         }
         return sz;
@@ -1652,11 +2705,35 @@ static size_t detect_image_size(const void *image) {
 
 static CUresult load_module_bytes(CUmodule *module, const void *data, size_t sz) {
     if (!module || !data || sz == 0) return CUDA_ERROR_INVALID_IMAGE;
+    if (sz > NV_CUDA_MAX_STAGE_BLOB_SIZE) return CUDA_ERROR_OUT_OF_MEMORY;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+
+    if (sz > NV_CUDA_STAGE_BLOB_CHUNK_MAX) {
+        uint64_t blob_id = 0;
+        r = nvgpu_cuda_pro_stage_blob(data, sz, &blob_id);
+        if (r != CUDA_SUCCESS) return r;
+        uint8_t pkt[sizeof(struct nv_cu_mod_load_req) + sizeof(uint64_t)];
+        struct nv_cu_mod_load_req ml = {
+            .hdr = { NV_CU_MODULE_LOAD_DATA, NV_CU_MOD_FLAG_STAGED_BLOB, (uint64_t)(uintptr_t)c },
+            .image_size = sz,
+        };
+        memcpy(pkt, &ml, sizeof(ml));
+        memcpy(pkt + sizeof(ml), &blob_id, sizeof(blob_id));
+        struct nv_cu_u64_resp resp;
+        memset(&resp, 0, sizeof(resp));
+        uint32_t rlen = 0;
+        int rc = cuda_rpc(pkt, (uint32_t)sizeof(pkt), &resp, sizeof(resp), &rlen, false, NULL);
+        if (rc != 0) {
+            (void)nvgpu_cuda_pro_free_blob(blob_id);
+            return CUDA_ERROR_UNKNOWN;
+        }
+        if (resp.hdr.cu_result == CUDA_SUCCESS) *module = (CUmodule)(uintptr_t)resp.r0;
+        return resp.hdr.cu_result;
+    }
+
     size_t pkt_sz = sizeof(struct nv_cu_mod_load_req) + sz;
-    if (pkt_sz > NV_BRIDGE_BIG_SIZE) return CUDA_ERROR_OUT_OF_MEMORY;
     uint8_t *pkt = (uint8_t *)malloc(pkt_sz);
     if (!pkt) return CUDA_ERROR_OUT_OF_MEMORY;
     struct nv_cu_mod_load_req ml = {
@@ -1705,7 +2782,7 @@ CUAPI CUresult cuModuleLoad(CUmodule *module, const char *fname) {
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || (size_t)sz > NV_BRIDGE_BIG_SIZE - 4096U) { fclose(fp); return CUDA_ERROR_INVALID_IMAGE; }
+    if (sz <= 0 || (size_t)sz >= NV_CUDA_MAX_STAGE_BLOB_SIZE) { fclose(fp); return CUDA_ERROR_INVALID_IMAGE; }
     uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1);
     if (!buf) { fclose(fp); return CUDA_ERROR_OUT_OF_MEMORY; }
     size_t n = fread(buf, 1, (size_t)sz, fp);
@@ -1721,6 +2798,7 @@ CUAPI CUresult cuModuleUnload(CUmodule hmod) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     return rpc_u64(NV_CU_MODULE_UNLOAD, c, (uint64_t)(uintptr_t)hmod, 0, 0, 0, 0, 0, NULL);
 }
 
@@ -1826,7 +2904,7 @@ CUAPI CUresult cuFuncSetCacheConfig(CUfunction hfunc, int config) {
 
 CUAPI CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
     int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize, unsigned int flags) {
-    if (!numBlocks) return CUDA_ERROR_INVALID_VALUE;
+    if (!numBlocks || !func || blockSize <= 0) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
@@ -1842,18 +2920,76 @@ CUAPI CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(
     return cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(numBlocks, func, blockSize, dynamicSMemSize, 0);
 }
 
-CUAPI CUresult cuOccupancyMaxPotentialBlockSize(
-    int *minGridSize, int *blockSize, CUfunction func, void *cb, size_t dynamicSMemSize, int blockSizeLimit) {
-    (void)cb;
-    if (!minGridSize || !blockSize) return CUDA_ERROR_INVALID_VALUE;
+CUAPI CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(
+    int *minGridSize, int *blockSize, CUfunction func,
+    CUoccupancyB2DSize blockSizeToDynamicSMemSize,
+    size_t dynamicSMemSize, int blockSizeLimit, unsigned int flags) {
+    if (!minGridSize || !blockSize || !func) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+
+    if (!blockSizeToDynamicSMemSize) {
+        struct nv_cu_u64_resp resp;
+        r = rpc_u64(NV_CU_OCCUPANCY_POTENTIAL_SIZE, c, (uint64_t)(uintptr_t)func,
+                    dynamicSMemSize, (uint64_t)(int64_t)blockSizeLimit, flags, 0, 0, &resp);
+        if (r == CUDA_SUCCESS) {
+            *minGridSize = (int)resp.r0;
+            *blockSize = (int)resp.r1;
+        }
+        return r;
+    }
+
+    /* Evaluate host callback locally across warp-sized block candidates (32..1024)
+     * so host function pointers are NEVER sent across the VM boundary into Linux! */
+    int max_threads = 1024;
+    pthread_mutex_lock(&g_state_mtx);
+    local_func_t *lf = find_func_locked(func);
+    if (lf && lf->max_threads > 0) max_threads = lf->max_threads;
+    pthread_mutex_unlock(&g_state_mtx);
+    if (max_threads > 1024) max_threads = 1024;
+
+    int limit = (blockSizeLimit > 0 && blockSizeLimit < max_threads) ? blockSizeLimit : max_threads;
+    struct nv_cu_occ_table_req ot;
+    memset(&ot, 0, sizeof(ot));
+    ot.hdr.fn = NV_CU_OCCUPANCY_POTENTIAL_TABLE;
+    ot.hdr.ctx_id = (uint64_t)(uintptr_t)c;
+    ot.func_id = (uint64_t)(uintptr_t)func;
+    ot.occ_flags = flags;
+
+    uint32_t n = 0;
+    if (limit < 32) {
+        ot.block_sizes[0] = limit;
+        ot.dyn_smem[0] = (uint64_t)blockSizeToDynamicSMemSize(limit);
+        n = 1;
+    } else {
+        for (int b = 32; b <= limit && n < NV_CUDA_OCC_MAX_CANDIDATES; b += 32) {
+            ot.block_sizes[n] = b;
+            ot.dyn_smem[n] = (uint64_t)blockSizeToDynamicSMemSize(b);
+            n++;
+        }
+    }
+    ot.num_candidates = n;
+
     struct nv_cu_u64_resp resp;
-    r = rpc_u64(NV_CU_OCCUPANCY_POTENTIAL_SIZE, c, (uint64_t)(uintptr_t)func,
-                dynamicSMemSize, (uint64_t)(int64_t)blockSizeLimit, 0, 0, 0, &resp);
-    if (r == CUDA_SUCCESS) { *minGridSize = (int)resp.r0; *blockSize = (int)resp.r1; }
-    return r;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&ot, sizeof(ot), &resp, sizeof(resp), &rlen, false, NULL) != 0)
+        return CUDA_ERROR_UNKNOWN;
+    if (resp.hdr.cu_result == CUDA_SUCCESS) {
+        *minGridSize = (int)resp.r0;
+        *blockSize = (int)resp.r1;
+    }
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult cuOccupancyMaxPotentialBlockSize(
+    int *minGridSize, int *blockSize, CUfunction func,
+    CUoccupancyB2DSize blockSizeToDynamicSMemSize,
+    size_t dynamicSMemSize, int blockSizeLimit) {
+    return cuOccupancyMaxPotentialBlockSizeWithFlags(
+        minGridSize, blockSize, func, blockSizeToDynamicSMemSize,
+        dynamicSMemSize, blockSizeLimit, 0);
 }
 
 /* --- Linker --- */
@@ -1883,11 +3019,39 @@ CUAPI CUresult cuLinkAddData_v2(CUlinkState state, int type, void *data, size_t 
                                 const char *name, unsigned int numOptions, int *options, void **optionValues) {
     (void)numOptions; (void)options; (void)optionValues;
     if (!state || !data || size == 0) return CUDA_ERROR_INVALID_VALUE;
+    if (size > NV_CUDA_MAX_STAGE_BLOB_SIZE) return CUDA_ERROR_OUT_OF_MEMORY;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+
+    if (size > NV_CUDA_STAGE_BLOB_CHUNK_MAX) {
+        uint64_t blob_id = 0;
+        r = nvgpu_cuda_pro_stage_blob(data, size, &blob_id);
+        if (r != CUDA_SUCCESS) return r;
+        uint8_t pkt[sizeof(struct nv_cu_link_add_req) + sizeof(uint64_t)];
+        struct nv_cu_link_add_req lr;
+        memset(&lr, 0, sizeof(lr));
+        lr.hdr.fn = NV_CU_LINK_ADD_DATA;
+        lr.hdr.flags = NV_CU_MOD_FLAG_STAGED_BLOB;
+        lr.hdr.ctx_id = (uint64_t)(uintptr_t)c;
+        lr.link_id = (uint64_t)(uintptr_t)state;
+        lr.jit_input_type = (uint32_t)type;
+        lr.data_size = (uint32_t)size;
+        if (name) snprintf(lr.name, sizeof(lr.name), "%s", name);
+        memcpy(pkt, &lr, sizeof(lr));
+        memcpy(pkt + sizeof(lr), &blob_id, sizeof(blob_id));
+        struct nv_cu_u64_resp resp;
+        memset(&resp, 0, sizeof(resp));
+        uint32_t rlen = 0;
+        int rc = cuda_rpc(pkt, (uint32_t)sizeof(pkt), &resp, sizeof(resp), &rlen, false, NULL);
+        if (rc != 0) {
+            (void)nvgpu_cuda_pro_free_blob(blob_id);
+            return CUDA_ERROR_UNKNOWN;
+        }
+        return resp.hdr.cu_result;
+    }
+
     size_t pkt_sz = sizeof(struct nv_cu_link_add_req) + size;
-    if (pkt_sz > NV_BRIDGE_BIG_SIZE) return CUDA_ERROR_OUT_OF_MEMORY;
     uint8_t *pkt = (uint8_t *)malloc(pkt_sz);
     if (!pkt) return CUDA_ERROR_OUT_OF_MEMORY;
     struct nv_cu_link_add_req lr;
@@ -1963,21 +3127,11 @@ CUAPI CUresult cuLinkDestroy(CUlinkState state) {
 }
 
 /* ============================================================================
- * Kernel Launches (exact parameter packing via cuFuncGetParamInfo)
+ * Kernel Launches (exact parameter packing + NV_CUDA_OP_BATCH_ASYNC queueing)
  * ============================================================================ */
-static CUresult do_launch(uint32_t op, CUfunction f,
-                          unsigned int gx, unsigned int gy, unsigned int gz,
-                          unsigned int bx, unsigned int by, unsigned int bz,
-                          unsigned int smem, CUstream stream,
-                          void **kernelParams, void **extra) {
-    if (!f || (kernelParams && extra)) return CUDA_ERROR_INVALID_VALUE;
-    CUcontext c = NULL;
-    CUresult r = require_ctx(&c);
-    if (r != CUDA_SUCCESS) return r;
-
-    uint8_t pbuf[4096];
-    uint32_t psz = 0;
-
+static CUresult pack_launch_params(CUfunction f, void **kernelParams, void **extra,
+                                   uint8_t pbuf[4096], uint32_t *out_psz) {
+    *out_psz = 0;
     if (extra) {
         const void *bptr = NULL;
         size_t bsz = 0;
@@ -1986,10 +3140,12 @@ static CUresult do_launch(uint32_t op, CUfunction f,
             else if (extra[i] == CU_LAUNCH_PARAM_BUFFER_SIZE && extra[i + 1]) bsz = *(const size_t *)extra[++i];
             else return CUDA_ERROR_INVALID_VALUE;
         }
-        if (bsz > sizeof(pbuf) || (bsz && !bptr)) return CUDA_ERROR_INVALID_VALUE;
+        if (bsz > 4096U || (bsz && !bptr)) return CUDA_ERROR_INVALID_VALUE;
         if (bsz > 0) memcpy(pbuf, bptr, bsz);
-        psz = (uint32_t)bsz;
-    } else if (kernelParams) {
+        *out_psz = (uint32_t)bsz;
+        return CUDA_SUCCESS;
+    }
+    if (kernelParams) {
         pthread_mutex_lock(&g_state_mtx);
         local_func_t *lf = find_func_locked(f);
         bool has_info = (lf != NULL && lf->has_param_info);
@@ -1999,19 +3155,37 @@ static CUresult do_launch(uint32_t op, CUfunction f,
         if (has_info && cnt > 0) memcpy(descs, lf->params, cnt * sizeof(descs[0]));
         pthread_mutex_unlock(&g_state_mtx);
 
-        if (!has_info || tot > sizeof(pbuf)) return CUDA_ERROR_INVALID_VALUE;
+        if (!has_info || tot > 4096U) return CUDA_ERROR_INVALID_VALUE;
         if (tot > 0) {
             memset(pbuf, 0, tot);
             for (uint32_t i = 0; i < cnt; i++) {
                 if (!kernelParams[i]) return CUDA_ERROR_INVALID_VALUE;
-                if (descs[i].offset + descs[i].size > sizeof(pbuf)) return CUDA_ERROR_INVALID_VALUE;
+                if (descs[i].offset + descs[i].size > 4096U) return CUDA_ERROR_INVALID_VALUE;
                 memcpy(pbuf + descs[i].offset, kernelParams[i], descs[i].size);
             }
-            psz = tot;
+            *out_psz = tot;
         }
     }
+    return CUDA_SUCCESS;
+}
 
-    uint8_t pkt[sizeof(struct nv_cu_launch_req) + 4096];
+static CUresult do_launch(uint32_t op, CUfunction f,
+                          unsigned int gx, unsigned int gy, unsigned int gz,
+                          unsigned int bx, unsigned int by, unsigned int bz,
+                          unsigned int smem, CUstream stream,
+                          void **kernelParams, void **extra) {
+    if (!f || (kernelParams && extra)) return CUDA_ERROR_INVALID_VALUE;
+    if (!gx || !gy || !gz || !bx || !by || !bz || (uint64_t)bx * by * bz > 1024ULL)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+
+    uint8_t pbuf[4096];
+    uint32_t psz = 0;
+    r = pack_launch_params(f, kernelParams, extra, pbuf, &psz);
+    if (r != CUDA_SUCCESS) return r;
+
     struct nv_cu_launch_req lr = {
         .hdr = { op, 0, (uint64_t)(uintptr_t)c },
         .func_id = (uint64_t)(uintptr_t)f,
@@ -2021,9 +3195,14 @@ static CUresult do_launch(uint32_t op, CUfunction f,
         .shared_mem_bytes = smem,
         .param_buf_size = psz,
     };
+
+    if (op == NV_CU_LAUNCH_KERNEL) {
+        return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &lr, sizeof(lr), psz ? pbuf : NULL, psz);
+    }
+
+    uint8_t pkt[sizeof(struct nv_cu_launch_req) + 4096];
     memcpy(pkt, &lr, sizeof(lr));
     if (psz > 0) memcpy(pkt + sizeof(lr), pbuf, psz);
-
     struct nv_cu_u64_resp resp;
     uint32_t rlen = 0;
     if (cuda_rpc(pkt, (uint32_t)(sizeof(lr) + psz), &resp, sizeof(resp), &rlen, false, NULL) != 0)
@@ -2047,8 +3226,60 @@ CUAPI CUresult cuLaunchCooperativeKernel(CUfunction f,
     return do_launch(NV_CU_LAUNCH_COOP_KERNEL, f, gx, gy, gz, bx, by, bz, smem, stream, kernelParams, NULL);
 }
 
+CUAPI CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f,
+                                void **kernelParams, void **extra) {
+    if (!config || !f || (kernelParams && extra)) return CUDA_ERROR_INVALID_VALUE;
+    if (!config->gridDimX || !config->gridDimY || !config->gridDimZ ||
+        !config->blockDimX || !config->blockDimY || !config->blockDimZ ||
+        (uint64_t)config->blockDimX * config->blockDimY * config->blockDimZ > 1024ULL)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (config->numAttrs > NV_CUDA_MAX_LAUNCH_ATTRS || (config->numAttrs > 0 && !config->attrs))
+        return CUDA_ERROR_INVALID_VALUE;
+
+    if (config->numAttrs == 0) {
+        return cuLaunchKernel(f,
+                              config->gridDimX, config->gridDimY, config->gridDimZ,
+                              config->blockDimX, config->blockDimY, config->blockDimZ,
+                              config->sharedMemBytes, config->hStream,
+                              kernelParams, extra);
+    }
+
+    CUcontext c = NULL;
+    CUresult r = require_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+
+    uint8_t pbuf[4096];
+    uint32_t psz = 0;
+    r = pack_launch_params(f, kernelParams, extra, pbuf, &psz);
+    if (r != CUDA_SUCCESS) return r;
+
+    uint8_t tail[NV_CUDA_MAX_LAUNCH_ATTRS * sizeof(struct nv_cu_launch_attr_wire) + 4096];
+    size_t attrs_sz = (size_t)config->numAttrs * sizeof(struct nv_cu_launch_attr_wire);
+    for (uint32_t i = 0; i < config->numAttrs; i++) {
+        struct nv_cu_launch_attr_wire aw;
+        memset(&aw, 0, sizeof(aw));
+        aw.id = config->attrs[i].id;
+        memcpy(aw.val, config->attrs[i].value.pad, sizeof(aw.val));
+        memcpy(tail + i * sizeof(aw), &aw, sizeof(aw));
+    }
+    if (psz > 0) memcpy(tail + attrs_sz, pbuf, psz);
+
+    struct nv_cu_launch_ex_req lx = {
+        .hdr = { NV_CU_LAUNCH_KERNEL_EX, 0, (uint64_t)(uintptr_t)c },
+        .func_id = (uint64_t)(uintptr_t)f,
+        .stream_id = (uint64_t)(uintptr_t)config->hStream,
+        .grid_x = config->gridDimX, .grid_y = config->gridDimY, .grid_z = config->gridDimZ,
+        .block_x = config->blockDimX, .block_y = config->blockDimY, .block_z = config->blockDimZ,
+        .shared_mem_bytes = config->sharedMemBytes,
+        .num_attrs = config->numAttrs,
+        .param_buf_size = psz,
+    };
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &lx, sizeof(lx),
+                                tail, (uint32_t)(attrs_sz + psz));
+}
+
 /* ============================================================================
- * Streams & Events
+ * Streams & Events (with Zero-IPC sem_pool CUevent Completion)
  * ============================================================================ */
 CUAPI CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
     if (!phStream) return CUDA_ERROR_INVALID_VALUE;
@@ -2076,6 +3307,7 @@ CUAPI CUresult cuStreamDestroy_v2(CUstream hStream) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     return rpc_u64(NV_CU_STREAM_DESTROY, c, (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, 0, NULL);
 }
 CUAPI CUresult cuStreamDestroy(CUstream s) { return cuStreamDestroy_v2(s); }
@@ -2084,22 +3316,33 @@ CUAPI CUresult cuStreamSynchronize(CUstream hStream) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_STREAM_SYNC, c, (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, 0, NULL);
+    CUresult fr = cuda_batch_flush();
+    r = rpc_u64(NV_CU_STREAM_SYNC, c, (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, 0, NULL);
+    if (fr != CUDA_SUCCESS && r == CUDA_SUCCESS) r = fr;
+    return consume_sticky_or(r);
 }
 
 CUAPI CUresult cuStreamQuery(CUstream hStream) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    CUresult fr = cuda_batch_flush();
+    if (fr != CUDA_SUCCESS) return fr;
     return rpc_u64(NV_CU_STREAM_QUERY, c, (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, 0, NULL);
 }
 
 CUAPI CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+    if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_STREAM_WAIT_EVENT, c, (uint64_t)(uintptr_t)hStream,
-                   (uint64_t)(uintptr_t)hEvent, Flags, 0, 0, 0, NULL);
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_STREAM_WAIT_EVENT, 0, (uint64_t)(uintptr_t)c },
+        .a0 = (uint64_t)(uintptr_t)hStream,
+        .a1 = (uint64_t)(uintptr_t)hEvent,
+        .a2 = Flags,
+    };
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &req, sizeof(req), NULL, 0);
 }
 
 CUAPI CUresult cuStreamGetFlags(CUstream hStream, unsigned int *flags) {
@@ -2131,42 +3374,139 @@ CUAPI CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     if (r != CUDA_SUCCESS) return r;
     struct nv_cu_u64_resp resp;
     r = rpc_u64(NV_CU_EVENT_CREATE, c, Flags, 0, 0, 0, 0, 0, &resp);
-    if (r == CUDA_SUCCESS) *phEvent = (CUevent)(uintptr_t)resp.r0;
+    if (r == CUDA_SUCCESS) {
+        CUevent ev = (CUevent)(uintptr_t)resp.r0;
+        uint32_t sem_slot = (uint32_t)resp.r1;
+        pthread_mutex_lock(&g_state_mtx);
+        for (int i = 0; i < MAX_LOCAL_EVENTS; i++) {
+            if (!g_events[i].in_use) {
+                g_events[i] = (local_event_t){
+                    .in_use = true,
+                    .ev = ev,
+                    .sem_slot = sem_slot,
+                    .spin_cnt = 0,
+                    .host_ticket = 0,
+                };
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_state_mtx);
+        *phEvent = ev;
+    }
     return r;
 }
 
 CUAPI CUresult cuEventDestroy_v2(CUevent hEvent) {
+    if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
+    pthread_mutex_lock(&g_state_mtx);
+    local_event_t *le = find_event_locked(hEvent);
+    if (le) le->in_use = false;
+    pthread_mutex_unlock(&g_state_mtx);
     return rpc_u64(NV_CU_EVENT_DESTROY, c, (uint64_t)(uintptr_t)hEvent, 0, 0, 0, 0, 0, NULL);
 }
 CUAPI CUresult cuEventDestroy(CUevent e) { return cuEventDestroy_v2(e); }
 
 CUAPI CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+    if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_EVENT_RECORD, c, (uint64_t)(uintptr_t)hEvent,
-                   (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, NULL);
+
+    uint32_t sem_slot = UINT32_MAX;
+    uint64_t ticket = 0;
+    pthread_mutex_lock(&g_state_mtx);
+    local_event_t *le = find_event_locked(hEvent);
+    if (le) {
+        sem_slot = le->sem_slot;
+        ticket = ++le->host_ticket;
+        le->spin_cnt = 0;
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_EVENT_RECORD, 0, (uint64_t)(uintptr_t)c },
+        .a0 = (uint64_t)(uintptr_t)hEvent,
+        .a1 = (uint64_t)(uintptr_t)hStream,
+        .a2 = sem_slot,
+        .a3 = ticket,
+    };
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &req, sizeof(req), NULL, 0);
+}
+
+CUAPI CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
+    (void)flags;
+    return cuEventRecord(hEvent, hStream);
 }
 
 CUAPI CUresult cuEventSynchronize(CUevent hEvent) {
+    if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_EVENT_SYNC, c, (uint64_t)(uintptr_t)hEvent, 0, 0, 0, 0, 0, NULL);
+    CUresult fr = cuda_batch_flush();
+    r = rpc_u64(NV_CU_EVENT_SYNC, c, (uint64_t)(uintptr_t)hEvent, 0, 0, 0, 0, 0, NULL);
+    if (fr != CUDA_SUCCESS && r == CUDA_SUCCESS) r = fr;
+    return consume_sticky_or(r);
 }
 
 CUAPI CUresult cuEventQuery(CUevent hEvent) {
+    if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_EVENT_QUERY, c, (uint64_t)(uintptr_t)hEvent, 0, 0, 0, 0, 0, NULL);
+
+    /* Flush any un-submitted async commands before polling completion */
+    if (__atomic_load_n(&g_batch_cmds, __ATOMIC_ACQUIRE) > 0) {
+        CUresult fr = cuda_batch_flush();
+        if (fr != CUDA_SUCCESS) return fr;
+    }
+
+    uint32_t sem_slot = UINT32_MAX;
+    uint64_t ticket = 0;
+    uint32_t spins = 0;
+    bool tracked = false;
+
+    pthread_mutex_lock(&g_state_mtx);
+    local_event_t *le = find_event_locked(hEvent);
+    if (le) {
+        tracked = true;
+        sem_slot = le->sem_slot;
+        ticket = le->host_ticket;
+        spins = ++le->spin_cnt;
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+
+    /* Zero-IPC shared-memory completion check via g_shm + NV_BRIDGE_SEM_OFF */
+    if (tracked && g_shm != NULL && g_shm_size >= (NV_BRIDGE_SEM_OFF + NV_BRIDGE_SEM_TOTAL_SZ) &&
+        sem_slot < NV_BRIDGE_SEM_MAX && sem_pool_is_enabled()) {
+        if (ticket == 0) {
+            __atomic_fetch_add(&g_stat_zero_ipc_queries, 1ULL, __ATOMIC_RELAXED);
+            return CUDA_SUCCESS;
+        }
+        const uint8_t *slot_ptr = g_shm + NV_BRIDGE_SEM_OFF + (size_t)sem_slot * 16U;
+        uint64_t done = __atomic_load_n((const uint64_t *)slot_ptr, __ATOMIC_ACQUIRE);
+        if (done >= ticket) {
+            int32_t err = __atomic_load_n((const int32_t *)(slot_ptr + 8U), __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_stat_zero_ipc_queries, 1ULL, __ATOMIC_RELAXED);
+            return (CUresult)err;
+        }
+        /* Zero-RPC spin while guest sem_poller (25 us cadence) tracks active ticket;
+         * periodic fallback every 65536 spins guarantees progress even under heavy VM load. */
+        if ((spins & 0xFFFFU) != 0U) {
+            __atomic_fetch_add(&g_stat_zero_ipc_queries, 1ULL, __ATOMIC_RELAXED);
+            return CUDA_ERROR_NOT_READY;
+        }
+    }
+
+    return rpc_u64(NV_CU_EVENT_QUERY, c, (uint64_t)(uintptr_t)hEvent, sem_slot, ticket, 0, 0, 0, NULL);
 }
 
 CUAPI CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
-    if (!pMilliseconds) return CUDA_ERROR_INVALID_VALUE;
+    if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
@@ -2276,12 +3616,14 @@ CUAPI CUresult cuMemGetAccess(unsigned long long *flags, const CUmemLocation *lo
 }
 
 /* ============================================================================
- * CUDA Graphs
+ * CUDA Graphs (Stream Capture, Instantiate & Batched Launch)
  * ============================================================================ */
 CUAPI CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    CUresult fr = cuda_batch_flush();
+    if (fr != CUDA_SUCCESS) return fr;
     return rpc_u64(NV_CU_STREAM_BEGIN_CAPTURE, c, (uint64_t)(uintptr_t)hStream,
                    (uint64_t)(int64_t)mode, 0, 0, 0, 0, NULL);
 }
@@ -2292,6 +3634,8 @@ CUAPI CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    CUresult fr = cuda_batch_flush();
+    if (fr != CUDA_SUCCESS) return fr;
     struct nv_cu_u64_resp resp;
     r = rpc_u64(NV_CU_STREAM_END_CAPTURE, c, (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, 0, &resp);
     if (r == CUDA_SUCCESS) *phGraph = (CUgraph)(uintptr_t)resp.r0;
@@ -2303,6 +3647,8 @@ CUAPI CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    CUresult fr = cuda_batch_flush();
+    if (fr != CUDA_SUCCESS) return fr;
     struct nv_cu_u64_resp resp;
     r = rpc_u64(NV_CU_STREAM_IS_CAPTURING, c, (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, 0, &resp);
     if (r == CUDA_SUCCESS) *captureStatus = (int)resp.r0;
@@ -2321,14 +3667,16 @@ CUAPI CUresult cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
 }
 
 CUAPI CUresult cuGraphDestroy(CUgraph hGraph) {
+    if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     return rpc_u64(NV_CU_GRAPH_DESTROY, c, (uint64_t)(uintptr_t)hGraph, 0, 0, 0, 0, 0, NULL);
 }
 
 CUAPI CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
-    if (!phGraphExec) return CUDA_ERROR_INVALID_VALUE;
+    if (!phGraphExec || !hGraph) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
@@ -2348,14 +3696,20 @@ CUAPI CUresult cuGraphInstantiate(CUgraphExec *pe, CUgraph g, void *en, char *lb
 }
 
 CUAPI CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
+    if (!hGraphExec) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
-    return rpc_u64(NV_CU_GRAPH_LAUNCH, c, (uint64_t)(uintptr_t)hGraphExec,
-                   (uint64_t)(uintptr_t)hStream, 0, 0, 0, 0, NULL);
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CU_GRAPH_LAUNCH, 0, (uint64_t)(uintptr_t)c },
+        .a0 = (uint64_t)(uintptr_t)hGraphExec,
+        .a1 = (uint64_t)(uintptr_t)hStream,
+    };
+    return cuda_batch_enqueue_2((uint64_t)(uintptr_t)c, &req, sizeof(req), NULL, 0);
 }
 
 CUAPI CUresult cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream) {
+    if (!hGraphExec) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
@@ -2364,9 +3718,11 @@ CUAPI CUresult cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream) {
 }
 
 CUAPI CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
+    if (!hGraphExec) return CUDA_ERROR_INVALID_VALUE;
     CUcontext c = NULL;
     CUresult r = require_ctx(&c);
     if (r != CUDA_SUCCESS) return r;
+    (void)cuda_batch_flush();
     return rpc_u64(NV_CU_GRAPH_EXEC_DESTROY, c, (uint64_t)(uintptr_t)hGraphExec, 0, 0, 0, 0, 0, NULL);
 }
 
@@ -2487,6 +3843,427 @@ CUAPI CUresult cuDestroyExternalSemaphore(CUexternalSemaphore extSem) {
 }
 
 /* ============================================================================
+ * Companion Pro/Media Library Bridge Exports (OptiX, NVENC, NVDEC)
+ * ============================================================================ */
+CUAPI uint64_t nvgpu_cuda_current_ctx_id(void) {
+    return (uint64_t)(uintptr_t)cur_ctx();
+}
+
+CUAPI CUresult nvgpu_cuda_pro_rpc(const void *req, uint32_t req_len,
+                                  void *resp, uint32_t resp_cap, uint32_t *out_len) {
+    if (!req || req_len < sizeof(struct nv_cuda_req_hdr)) return CUDA_ERROR_INVALID_VALUE;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    int rc = cuda_rpc(req, req_len, resp, resp_cap, out_len, false, NULL);
+    return (rc == 0) ? CUDA_SUCCESS : CUDA_ERROR_NO_DEVICE;
+}
+
+CUAPI CUresult nvgpu_cuda_pro_free_blob(uint64_t blob_id) {
+    if (blob_id == 0) return CUDA_SUCCESS;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    struct nv_cu_stage_blob_req req;
+    memset(&req, 0, sizeof(req));
+    req.hdr.fn = NV_CU_STAGE_BLOB;
+    req.action = NV_STAGE_BLOB_FREE;
+    req.blob_id = blob_id;
+    struct nv_cu_u64_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0 ||
+        rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult nvgpu_cuda_pro_stage_blob(const void *data, size_t size, uint64_t *out_blob_id) {
+    if (!data || size == 0 || size > NV_CUDA_MAX_STAGE_BLOB_SIZE || !out_blob_id)
+        return CUDA_ERROR_INVALID_VALUE;
+    *out_blob_id = 0;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+
+    struct nv_cu_stage_blob_req breq;
+    memset(&breq, 0, sizeof(breq));
+    breq.hdr.fn = NV_CU_STAGE_BLOB;
+    breq.action = NV_STAGE_BLOB_BEGIN;
+    breq.total_size = (uint64_t)size;
+
+    struct nv_cu_u64_resp bresp;
+    memset(&bresp, 0, sizeof(bresp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&breq, sizeof(breq), &bresp, sizeof(bresp), &rlen, false, NULL) != 0 ||
+        rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    if (bresp.hdr.cu_result != CUDA_SUCCESS || bresp.r0 == 0) {
+        return bresp.hdr.cu_result != CUDA_SUCCESS ? bresp.hdr.cu_result : CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    uint64_t bid = bresp.r0;
+
+    size_t max_chunk = size < NV_CUDA_STAGE_BLOB_CHUNK_MAX ? size : NV_CUDA_STAGE_BLOB_CHUNK_MAX;
+    uint8_t *pkt = (uint8_t *)malloc(sizeof(struct nv_cu_stage_blob_req) + max_chunk);
+    if (!pkt) {
+        (void)nvgpu_cuda_pro_free_blob(bid);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    size_t off = 0;
+    while (off < size) {
+        size_t chunk = size - off;
+        if (chunk > NV_CUDA_STAGE_BLOB_CHUNK_MAX) chunk = NV_CUDA_STAGE_BLOB_CHUNK_MAX;
+        struct nv_cu_stage_blob_req wreq;
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.hdr.fn = NV_CU_STAGE_BLOB;
+        wreq.action = NV_STAGE_BLOB_WRITE;
+        wreq.chunk_len = (uint32_t)chunk;
+        wreq.blob_id = bid;
+        wreq.offset = (uint64_t)off;
+        memcpy(pkt, &wreq, sizeof(wreq));
+        memcpy(pkt + sizeof(wreq), (const uint8_t *)data + off, chunk);
+
+        struct nv_cu_u64_resp wresp;
+        memset(&wresp, 0, sizeof(wresp));
+        uint32_t wrlen = 0;
+        if (cuda_rpc(pkt, (uint32_t)(sizeof(wreq) + chunk), &wresp, sizeof(wresp), &wrlen, false, NULL) != 0 ||
+            wrlen < sizeof(struct nv_cuda_resp_hdr) || wresp.hdr.cu_result != CUDA_SUCCESS) {
+            free(pkt);
+            (void)nvgpu_cuda_pro_free_blob(bid);
+            return (wrlen >= sizeof(struct nv_cuda_resp_hdr) && wresp.hdr.cu_result != CUDA_SUCCESS)
+                       ? wresp.hdr.cu_result : CUDA_ERROR_UNKNOWN;
+        }
+        off += chunk;
+    }
+
+    free(pkt);
+    *out_blob_id = bid;
+    return CUDA_SUCCESS;
+}
+
+CUAPI CUresult nvgpu_cuda_pro_query_caps(uint32_t optix_abi_probe, size_t optix_table_sz,
+                                         struct nv_cu_pro_caps_resp *out) {
+    if (!out) return CUDA_ERROR_INVALID_VALUE;
+    memset(out, 0, sizeof(*out));
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    struct nv_cu_u64_req req = {
+        .hdr = { NV_CUDA_OP_PRO_CAPS, 0, (uint64_t)(uintptr_t)cur_ctx() },
+        .a0 = optix_abi_probe,
+        .a1 = (uint64_t)optix_table_sz,
+    };
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), out, sizeof(*out), &rlen, false, NULL) != 0 ||
+        rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    return out->hdr.cu_result;
+}
+
+CUAPI CUresult nvgpu_cuda_pro_nvenc_max_version(uint32_t *out_ver, int *out_nvenc_status) {
+    if (!out_ver) return CUDA_ERROR_INVALID_VALUE;
+    *out_ver = 0;
+    if (out_nvenc_status) *out_nvenc_status = 1; /* NV_ENC_ERR_NO_ENCODE_DEVICE */
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    struct nv_cu_u64_resp resp;
+    CUresult r = rpc_u64(NV_CUDA_OP_NVENC_VERSION, cur_ctx(), 0, 0, 0, 0, 0, 0, &resp);
+    if (out_nvenc_status) *out_nvenc_status = (int)resp.r1;
+    if (r == CUDA_SUCCESS) *out_ver = (uint32_t)resp.r0;
+    return r;
+}
+
+CUAPI CUresult nvgpu_cuda_pro_cuvid_get_caps(struct nv_cu_cuvid_caps_wire *inout_caps) {
+    if (!inout_caps) return CUDA_ERROR_INVALID_VALUE;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    struct nv_cu_cuvid_caps_req req = {
+        .hdr = { NV_CUDA_OP_CUVID_GET_CAPS, 0, (uint64_t)(uintptr_t)cur_ctx() },
+        .caps = *inout_caps,
+    };
+    struct nv_cu_cuvid_caps_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), &resp, sizeof(resp), &rlen, false, NULL) != 0 ||
+        rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    if (rlen >= sizeof(resp)) *inout_caps = resp.caps;
+    return resp.hdr.cu_result;
+}
+
+CUAPI CUresult nvgpu_cuda_pro_optix_probe_abi(int abi_id, size_t table_sz,
+                                              int *out_optix_rc, uint32_t *out_flags,
+                                              uint32_t *out_max_abi) {
+    if (out_optix_rc) *out_optix_rc = 7802; /* OPTIX_ERROR_LIBRARY_NOT_FOUND */
+    if (out_flags) *out_flags = 0;
+    if (out_max_abi) *out_max_abi = 0;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    struct nv_cu_u64_resp resp;
+    CUresult r = rpc_u64(NV_CUDA_OP_OPTIX_QUERY, cur_ctx(),
+                         (uint64_t)(uint32_t)abi_id, (uint64_t)table_sz, 0, 0, 0, 0, &resp);
+    if (out_optix_rc) *out_optix_rc = (int)resp.r0;
+    if (out_flags) *out_flags = (uint32_t)resp.r1;
+    if (out_max_abi) *out_max_abi = (uint32_t)resp.r2;
+    return r;
+}
+
+/* --- Hardware Video Encode (NVENC) & Decode (NVDEC / CUVID) Session Bridge --- */
+static CUresult ensure_video_host_ctx(CUcontext *out_ctx) {
+    CUcontext c = cur_ctx();
+    if (c) {
+        if (out_ctx) *out_ctx = c;
+        return CUDA_SUCCESS;
+    }
+    CUresult r = cuInit(0);
+    if (r != CUDA_SUCCESS) return r;
+    CUcontext pctx = NULL;
+    r = cuDevicePrimaryCtxRetain(&pctx, 0);
+    if (r != CUDA_SUCCESS || !pctx) return (r != CUDA_SUCCESS) ? r : CUDA_ERROR_INVALID_CONTEXT;
+    (void)cuCtxSetCurrent(pctx);
+    if (out_ctx) *out_ctx = pctx;
+    return CUDA_SUCCESS;
+}
+
+CUAPI CUresult nvgpu_cuda_video_cma_alloc(size_t bytes, void **out_va, uint64_t *out_host_id) {
+    if (!out_va || !out_host_id || bytes == 0) return CUDA_ERROR_INVALID_VALUE;
+    *out_va = NULL;
+    *out_host_id = 0;
+    CUcontext c = NULL;
+    CUresult r = ensure_video_host_ctx(&c);
+    if (r != CUDA_SUCCESS) return r;
+    void *va = NULL;
+    r = cuMemHostAlloc(&va, bytes, 0);
+    if (r != CUDA_SUCCESS || !va) return (r != CUDA_SUCCESS) ? r : CUDA_ERROR_OUT_OF_MEMORY;
+    uint64_t hid = 0;
+    pthread_mutex_lock(&g_state_mtx);
+    for (int i = 0; i < MAX_LOCAL_HOSTS; i++) {
+        if (g_hosts[i].in_use && g_hosts[i].host_va == (uint8_t *)va) {
+            hid = g_hosts[i].host_id;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+    if (!hid) {
+        (void)cuMemFreeHost(va);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *out_va = va;
+    *out_host_id = hid;
+    return CUDA_SUCCESS;
+}
+
+CUAPI CUresult nvgpu_cuda_video_cma_free(void *va) {
+    if (!va) return CUDA_SUCCESS;
+    CUcontext c = NULL;
+    (void)ensure_video_host_ctx(&c);
+    return cuMemFreeHost(va);
+}
+
+CUAPI CUresult nvgpu_cuda_video_enc_open(const struct nv_cu_video_enc_open_req *in_req,
+                                         struct nv_cu_video_enc_open_resp *out_resp) {
+    if (!in_req || !out_resp) return CUDA_ERROR_INVALID_VALUE;
+    memset(out_resp, 0, sizeof(*out_resp));
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    struct nv_cu_video_enc_open_req req = *in_req;
+    req.hdr.fn = NV_CUDA_OP_VIDEO_ENC_OPEN;
+    req.hdr.flags = 0;
+    req.hdr.ctx_id = (uint64_t)(uintptr_t)cur_ctx();
+    uint32_t rlen = 0;
+    if (cuda_rpc(&req, sizeof(req), out_resp, sizeof(*out_resp), &rlen, false, NULL) != 0 ||
+        rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    return out_resp->hdr.cu_result;
+}
+
+CUAPI CUresult nvgpu_cuda_video_enc_frame(const struct nv_cu_video_enc_frame_req *in_req,
+                                          const void *inline_in, uint32_t inline_in_len,
+                                          struct nv_cu_video_enc_frame_resp *out_resp,
+                                          void *inline_out, uint32_t inline_out_cap) {
+    if (!in_req || !out_resp) return CUDA_ERROR_INVALID_VALUE;
+    memset(out_resp, 0, sizeof(*out_resp));
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+
+    struct nv_cu_video_enc_frame_req req = *in_req;
+    req.hdr.fn = NV_CUDA_OP_VIDEO_ENC_FRAME;
+    req.hdr.flags = 0;
+    req.hdr.ctx_id = (uint64_t)(uintptr_t)cur_ctx();
+
+    if (req.cma_host_id != 0 || inline_in_len == 0) {
+        uint32_t rlen = 0;
+        if (inline_out && inline_out_cap > 0 && req.cma_host_id == 0) {
+            size_t rcap = sizeof(*out_resp) + inline_out_cap;
+            uint8_t *rbuf = (uint8_t *)malloc(rcap);
+            if (!rbuf) return CUDA_ERROR_OUT_OF_MEMORY;
+            int st = cuda_rpc(&req, sizeof(req), rbuf, (uint32_t)rcap, &rlen, false, NULL);
+            if (st != 0 || rlen < sizeof(*out_resp)) {
+                free(rbuf);
+                return CUDA_ERROR_NO_DEVICE;
+            }
+            memcpy(out_resp, rbuf, sizeof(*out_resp));
+            if (out_resp->bitstream_len > 0 && out_resp->bitstream_len <= inline_out_cap &&
+                rlen >= sizeof(*out_resp) + out_resp->bitstream_len) {
+                memcpy(inline_out, rbuf + sizeof(*out_resp), out_resp->bitstream_len);
+            }
+            free(rbuf);
+            return out_resp->hdr.cu_result;
+        }
+        if (cuda_rpc(&req, sizeof(req), out_resp, sizeof(*out_resp), &rlen, false, NULL) != 0 ||
+            rlen < sizeof(struct nv_cuda_resp_hdr)) {
+            return CUDA_ERROR_NO_DEVICE;
+        }
+        return out_resp->hdr.cu_result;
+    }
+
+    size_t send_len = sizeof(req) + inline_in_len;
+    size_t rcap = sizeof(*out_resp) + inline_out_cap;
+    uint8_t *sbuf = (uint8_t *)malloc(send_len);
+    uint8_t *rbuf = (uint8_t *)malloc(rcap);
+    if (!sbuf || !rbuf) {
+        free(sbuf);
+        free(rbuf);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    memcpy(sbuf, &req, sizeof(req));
+    memcpy(sbuf + sizeof(req), inline_in, inline_in_len);
+    uint32_t rlen = 0;
+    int st = cuda_rpc(sbuf, (uint32_t)send_len, rbuf, (uint32_t)rcap, &rlen, false, NULL);
+    free(sbuf);
+    if (st != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        free(rbuf);
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    memcpy(out_resp, rbuf, rlen < sizeof(*out_resp) ? rlen : sizeof(*out_resp));
+    if (inline_out && out_resp->bitstream_len > 0) {
+        if (out_resp->bitstream_len > inline_out_cap) {
+            free(rbuf);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        if (rlen >= sizeof(*out_resp) + out_resp->bitstream_len) {
+            memcpy(inline_out, rbuf + sizeof(*out_resp), out_resp->bitstream_len);
+        }
+    }
+    free(rbuf);
+    return out_resp->hdr.cu_result;
+}
+
+CUAPI CUresult nvgpu_cuda_video_enc_close(uint64_t enc_id) {
+    if (!enc_id) return CUDA_SUCCESS;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    return rpc_u64(NV_CUDA_OP_VIDEO_ENC_CLOSE, cur_ctx(), enc_id, 0, 0, 0, 0, 0, NULL);
+}
+
+CUAPI CUresult nvgpu_cuda_video_dec_open(const struct nv_cu_video_dec_open_req *in_req,
+                                         const void *extradata,
+                                         struct nv_cu_video_dec_open_resp *out_resp) {
+    if (!in_req || !out_resp) return CUDA_ERROR_INVALID_VALUE;
+    memset(out_resp, 0, sizeof(*out_resp));
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+
+    struct nv_cu_video_dec_open_req req = *in_req;
+    req.hdr.fn = NV_CUDA_OP_VIDEO_DEC_OPEN;
+    req.hdr.flags = 0;
+    req.hdr.ctx_id = (uint64_t)(uintptr_t)cur_ctx();
+    if (!extradata) req.extradata_len = 0;
+
+    size_t send_len = sizeof(req) + req.extradata_len;
+    uint8_t *sbuf = (uint8_t *)malloc(send_len);
+    if (!sbuf) return CUDA_ERROR_OUT_OF_MEMORY;
+    memcpy(sbuf, &req, sizeof(req));
+    if (req.extradata_len > 0) memcpy(sbuf + sizeof(req), extradata, req.extradata_len);
+
+    uint32_t rlen = 0;
+    int st = cuda_rpc(sbuf, (uint32_t)send_len, out_resp, sizeof(*out_resp), &rlen, false, NULL);
+    free(sbuf);
+    if (st != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) return CUDA_ERROR_NO_DEVICE;
+    return out_resp->hdr.cu_result;
+}
+
+static CUresult video_dec_rpc_common(uint32_t op,
+                                     const struct nv_cu_video_dec_pkt_req *in_req,
+                                     const void *inline_pkt,
+                                     struct nv_cu_video_dec_frame_resp *out_resp,
+                                     void *inline_out, uint32_t inline_out_cap) {
+    if (!in_req || !out_resp) return CUDA_ERROR_INVALID_VALUE;
+    memset(out_resp, 0, sizeof(*out_resp));
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+
+    struct nv_cu_video_dec_pkt_req req = *in_req;
+    req.hdr.fn = op;
+    req.hdr.flags = 0;
+    req.hdr.ctx_id = (uint64_t)(uintptr_t)cur_ctx();
+
+    if (req.cma_host_id != 0) {
+        uint32_t rlen = 0;
+        if (cuda_rpc(&req, sizeof(req), out_resp, sizeof(*out_resp), &rlen, false, NULL) != 0 ||
+            rlen < sizeof(struct nv_cuda_resp_hdr)) {
+            return CUDA_ERROR_NO_DEVICE;
+        }
+        return out_resp->hdr.cu_result;
+    }
+
+    uint32_t pkt_bytes = (op == NV_CUDA_OP_VIDEO_DEC_PACKET && inline_pkt) ? req.pkt_len : 0U;
+    req.pkt_len = pkt_bytes;
+    size_t send_len = sizeof(req) + pkt_bytes;
+    size_t rcap = sizeof(*out_resp) + inline_out_cap;
+    uint8_t *sbuf = (uint8_t *)malloc(send_len);
+    uint8_t *rbuf = (uint8_t *)malloc(rcap);
+    if (!sbuf || !rbuf) {
+        free(sbuf);
+        free(rbuf);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    memcpy(sbuf, &req, sizeof(req));
+    if (pkt_bytes > 0) memcpy(sbuf + sizeof(req), inline_pkt, pkt_bytes);
+
+    uint32_t rlen = 0;
+    int st = cuda_rpc(sbuf, (uint32_t)send_len, rbuf, (uint32_t)rcap, &rlen, false, NULL);
+    free(sbuf);
+    if (st != 0 || rlen < sizeof(struct nv_cuda_resp_hdr)) {
+        free(rbuf);
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    memcpy(out_resp, rbuf, rlen < sizeof(*out_resp) ? rlen : sizeof(*out_resp));
+    if (out_resp->got_frame && inline_out) {
+        uint32_t fbytes = out_resp->luma_bytes + out_resp->chroma_bytes;
+        if (fbytes > inline_out_cap) {
+            free(rbuf);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        if (rlen >= sizeof(*out_resp) + fbytes) {
+            memcpy(inline_out, rbuf + sizeof(*out_resp), fbytes);
+        }
+    }
+    free(rbuf);
+    return out_resp->hdr.cu_result;
+}
+
+CUAPI CUresult nvgpu_cuda_video_dec_packet(const struct nv_cu_video_dec_pkt_req *in_req,
+                                           const void *inline_pkt,
+                                           struct nv_cu_video_dec_frame_resp *out_resp,
+                                           void *inline_out, uint32_t inline_out_cap) {
+    return video_dec_rpc_common(NV_CUDA_OP_VIDEO_DEC_PACKET, in_req, inline_pkt,
+                                out_resp, inline_out, inline_out_cap);
+}
+
+CUAPI CUresult nvgpu_cuda_video_dec_pull(uint64_t dec_id, uint64_t cma_host_id,
+                                         uint64_t out_cma_off, uint32_t out_cma_cap,
+                                         uint32_t out_pitch,
+                                         struct nv_cu_video_dec_frame_resp *out_resp,
+                                         void *inline_out, uint32_t inline_out_cap) {
+    struct nv_cu_video_dec_pkt_req req;
+    memset(&req, 0, sizeof(req));
+    req.dec_id = dec_id;
+    req.cma_host_id = cma_host_id;
+    req.out_cma_off = out_cma_off;
+    req.out_cma_cap = out_cma_cap;
+    req.out_pitch = out_pitch;
+    return video_dec_rpc_common(NV_CUDA_OP_VIDEO_DEC_PULL, &req, NULL,
+                                out_resp, inline_out, inline_out_cap);
+}
+
+CUAPI CUresult nvgpu_cuda_video_dec_close(uint64_t dec_id) {
+    if (!dec_id) return CUDA_SUCCESS;
+    if (!ensure_connected()) return CUDA_ERROR_NO_DEVICE;
+    return rpc_u64(NV_CUDA_OP_VIDEO_DEC_CLOSE, cur_ctx(), dec_id, 0, 0, 0, 0, 0, NULL);
+}
+
+/* ============================================================================
  * cuGetProcAddress / cuGetProcAddress_v2 (CUDA 3.2 .. 13.x symbol table)
  * ============================================================================ */
 CUAPI CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
@@ -2553,7 +4330,9 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuPointerGetAttributes", (void *)cuPointerGetAttributes },
     { "cuMemAllocManaged", (void *)cuMemAllocManaged },
     { "cuMemPrefetchAsync", (void *)cuMemPrefetchAsync },
+    { "cuMemPrefetchAsync_v2", (void *)cuMemPrefetchAsync_v2 },
     { "cuMemAdvise", (void *)cuMemAdvise },
+    { "cuMemAdvise_v2", (void *)cuMemAdvise_v2 },
     { "cuMemHostAlloc", (void *)cuMemHostAlloc },
     { "cuMemAllocHost", (void *)cuMemAllocHost_v2 },
     { "cuMemAllocHost_v2", (void *)cuMemAllocHost_v2 },
@@ -2561,6 +4340,8 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuMemHostGetDevicePointer", (void *)cuMemHostGetDevicePointer_v2 },
     { "cuMemHostGetDevicePointer_v2", (void *)cuMemHostGetDevicePointer_v2 },
     { "cuMemHostGetFlags", (void *)cuMemHostGetFlags },
+    { "cuMemcpy", (void *)cuMemcpy },
+    { "cuMemcpyAsync", (void *)cuMemcpyAsync },
     { "cuMemcpyHtoD", (void *)cuMemcpyHtoD_v2 },
     { "cuMemcpyHtoD_v2", (void *)cuMemcpyHtoD_v2 },
     { "cuMemcpyHtoDAsync", (void *)cuMemcpyHtoDAsync_v2 },
@@ -2573,6 +4354,16 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuMemcpyDtoD_v2", (void *)cuMemcpyDtoD_v2 },
     { "cuMemcpyDtoDAsync", (void *)cuMemcpyDtoDAsync_v2 },
     { "cuMemcpyDtoDAsync_v2", (void *)cuMemcpyDtoDAsync_v2 },
+    { "cuMemcpy2D", (void *)cuMemcpy2D_v2 },
+    { "cuMemcpy2D_v2", (void *)cuMemcpy2D_v2 },
+    { "cuMemcpy2DUnaligned", (void *)cuMemcpy2DUnaligned_v2 },
+    { "cuMemcpy2DUnaligned_v2", (void *)cuMemcpy2DUnaligned_v2 },
+    { "cuMemcpy2DAsync", (void *)cuMemcpy2DAsync_v2 },
+    { "cuMemcpy2DAsync_v2", (void *)cuMemcpy2DAsync_v2 },
+    { "cuMemcpy3D", (void *)cuMemcpy3D_v2 },
+    { "cuMemcpy3D_v2", (void *)cuMemcpy3D_v2 },
+    { "cuMemcpy3DAsync", (void *)cuMemcpy3DAsync_v2 },
+    { "cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2 },
     { "cuMemsetD8", (void *)cuMemsetD8_v2 },
     { "cuMemsetD8_v2", (void *)cuMemsetD8_v2 },
     { "cuMemsetD8Async", (void *)cuMemsetD8Async },
@@ -2582,6 +4373,23 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuMemsetD32", (void *)cuMemsetD32_v2 },
     { "cuMemsetD32_v2", (void *)cuMemsetD32_v2 },
     { "cuMemsetD32Async", (void *)cuMemsetD32Async },
+    { "cuArrayCreate", (void *)cuArrayCreate_v2 },
+    { "cuArrayCreate_v2", (void *)cuArrayCreate_v2 },
+    { "cuArrayGetDescriptor", (void *)cuArrayGetDescriptor_v2 },
+    { "cuArrayGetDescriptor_v2", (void *)cuArrayGetDescriptor_v2 },
+    { "cuArray3DCreate", (void *)cuArray3DCreate_v2 },
+    { "cuArray3DCreate_v2", (void *)cuArray3DCreate_v2 },
+    { "cuArray3DGetDescriptor", (void *)cuArray3DGetDescriptor_v2 },
+    { "cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2 },
+    { "cuArrayDestroy", (void *)cuArrayDestroy },
+    { "cuMipmappedArrayCreate", (void *)cuMipmappedArrayCreate },
+    { "cuMipmappedArrayGetLevel", (void *)cuMipmappedArrayGetLevel },
+    { "cuMipmappedArrayDestroy", (void *)cuMipmappedArrayDestroy },
+    { "cuTexObjectCreate", (void *)cuTexObjectCreate },
+    { "cuTexObjectDestroy", (void *)cuTexObjectDestroy },
+    { "cuTexObjectGetResourceDesc", (void *)cuTexObjectGetResourceDesc },
+    { "cuTexObjectGetTextureDesc", (void *)cuTexObjectGetTextureDesc },
+    { "cuTexObjectGetResourceViewDesc", (void *)cuTexObjectGetResourceViewDesc },
     { "cuModuleLoad", (void *)cuModuleLoad },
     { "cuModuleLoadData", (void *)cuModuleLoadData },
     { "cuModuleLoadDataEx", (void *)cuModuleLoadDataEx },
@@ -2596,6 +4404,7 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuOccupancyMaxActiveBlocksPerMultiprocessor", (void *)cuOccupancyMaxActiveBlocksPerMultiprocessor },
     { "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags", (void *)cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags },
     { "cuOccupancyMaxPotentialBlockSize", (void *)cuOccupancyMaxPotentialBlockSize },
+    { "cuOccupancyMaxPotentialBlockSizeWithFlags", (void *)cuOccupancyMaxPotentialBlockSizeWithFlags },
     { "cuLinkCreate", (void *)cuLinkCreate_v2 },
     { "cuLinkCreate_v2", (void *)cuLinkCreate_v2 },
     { "cuLinkAddData", (void *)cuLinkAddData_v2 },
@@ -2604,6 +4413,7 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuLinkDestroy", (void *)cuLinkDestroy },
     { "cuLaunchKernel", (void *)cuLaunchKernel },
     { "cuLaunchCooperativeKernel", (void *)cuLaunchCooperativeKernel },
+    { "cuLaunchKernelEx", (void *)cuLaunchKernelEx },
     { "cuStreamCreate", (void *)cuStreamCreate },
     { "cuStreamCreateWithPriority", (void *)cuStreamCreateWithPriority },
     { "cuStreamDestroy", (void *)cuStreamDestroy_v2 },
@@ -2617,6 +4427,7 @@ static const struct { const char *name; void *fn; } g_proc_table[] = {
     { "cuEventDestroy", (void *)cuEventDestroy_v2 },
     { "cuEventDestroy_v2", (void *)cuEventDestroy_v2 },
     { "cuEventRecord", (void *)cuEventRecord },
+    { "cuEventRecordWithFlags", (void *)cuEventRecordWithFlags },
     { "cuEventSynchronize", (void *)cuEventSynchronize },
     { "cuEventQuery", (void *)cuEventQuery },
     { "cuEventElapsedTime", (void *)cuEventElapsedTime },
@@ -2656,6 +4467,17 @@ CUAPI CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion,
     *pfn = NULL;
     if (flags > 2 || cudaVersion <= 0) return CUDA_ERROR_INVALID_VALUE;
     if (flags == 2 || cudaVersion < 3020 || cudaVersion > 13090) return CUDA_ERROR_NOT_SUPPORTED;
+    /* CUDA 12.2+ / 13.x maps bare cuMemPrefetchAsync / cuMemAdvise to CUmemLocation (_v2) */
+    if (cudaVersion >= 12020) {
+        if (strcmp(symbol, "cuMemPrefetchAsync") == 0) {
+            *pfn = (void *)cuMemPrefetchAsync_v2;
+            return CUDA_SUCCESS;
+        }
+        if (strcmp(symbol, "cuMemAdvise") == 0) {
+            *pfn = (void *)cuMemAdvise_v2;
+            return CUDA_SUCCESS;
+        }
+    }
     for (size_t i = 0; g_proc_table[i].name != NULL; i++) {
         if (strcmp(symbol, g_proc_table[i].name) == 0) {
             *pfn = g_proc_table[i].fn;
@@ -2676,6 +4498,10 @@ CUAPI CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersi
 
 __attribute__((destructor))
 static void libcuda_macos_fini(void) {
+    if (__atomic_load_n(&g_connected, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_batch_cmds, __ATOMIC_ACQUIRE) > 0) {
+        (void)cuda_batch_flush();
+    }
     if (g_shm) { munmap(g_shm, g_shm_size); g_shm = NULL; g_ctrl = NULL; }
     if (g_ram_fd >= 0) { close(g_ram_fd); g_ram_fd = -1; }
     if (g_sock_fd >= 0) { close(g_sock_fd); g_sock_fd = -1; }

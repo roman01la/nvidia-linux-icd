@@ -70,10 +70,17 @@ if [ "$RC_INS" = "0" ]; then
         /bin/busybox insmod /lib/modules/nvbridge.ko 2>/dev/null || true
         if [ -f /lib/modules/nvidia-uvm.ko ]; then
             /bin/busybox insmod /lib/modules/nvidia-uvm.ko || true
-            UVM_MAJ=$(/bin/busybox awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+            UVM_MAJ=""
+            while read -r _maj _name; do
+                if [ "$_name" = "nvidia-uvm" ]; then
+                    UVM_MAJ="$_maj"
+                    break
+                fi
+            done < /proc/devices
             if [ -n "$UVM_MAJ" ]; then
-                [ -e /dev/nvidia-uvm ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJ" 0
-                [ -e /dev/nvidia-uvm-tools ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1
+                [ -c /dev/nvidia-uvm ]       || { /bin/busybox rm -f /dev/nvidia-uvm;       /bin/busybox mknod -m 666 /dev/nvidia-uvm       c "$UVM_MAJ" 0; }
+                [ -c /dev/nvidia-uvm-tools ] || { /bin/busybox rm -f /dev/nvidia-uvm-tools; /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1; }
+                /bin/busybox chmod 666 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
             fi
         fi
         export VKD3D_DEBUG=info
@@ -107,7 +114,7 @@ export MALLOC_ARENA_MAX=2
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/busybox mkdir -p /tmp /tmp/nv_glcache /dev/shm /dev/pts /opt/nvgpu /mnt/host /root /run /var/tmp
+/bin/busybox mkdir -p /tmp /tmp/nv_glcache /tmp/nv_optixcache /dev/shm /dev/pts /opt/nvgpu /mnt/host /root /run /var/tmp
 /bin/busybox mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
 /bin/busybox mount -t devpts devpts /dev/pts 2>/dev/null || true
 
@@ -127,12 +134,23 @@ RC_INS=$?
 [ -e /dev/nvidia0 ]   || /bin/busybox mknod -m 666 /dev/nvidia0   c 195 0
 if [ "$RC_INS" = "0" ] && [ -f /lib/modules/nvidia-uvm.ko ]; then
     /bin/busybox insmod /lib/modules/nvidia-uvm.ko || echo "[init] WARN: insmod nvidia-uvm.ko failed"
-    UVM_MAJ=$(/bin/busybox awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+    UVM_MAJ=""
+    while read -r _maj _name; do
+        if [ "$_name" = "nvidia-uvm" ]; then
+            UVM_MAJ="$_maj"
+            break
+        fi
+    done < /proc/devices
     if [ -n "$UVM_MAJ" ]; then
-        [ -e /dev/nvidia-uvm ]       || /bin/busybox mknod -m 666 /dev/nvidia-uvm       c "$UVM_MAJ" 0
-        [ -e /dev/nvidia-uvm-tools ] || /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1
+        [ -c /dev/nvidia-uvm ]       || { /bin/busybox rm -f /dev/nvidia-uvm;       /bin/busybox mknod -m 666 /dev/nvidia-uvm       c "$UVM_MAJ" 0; }
+        [ -c /dev/nvidia-uvm-tools ] || { /bin/busybox rm -f /dev/nvidia-uvm-tools; /bin/busybox mknod -m 666 /dev/nvidia-uvm-tools c "$UVM_MAJ" 1; }
+        /bin/busybox chmod 666 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
         echo "[init] nvidia-uvm ready (major=$UVM_MAJ)"
     fi
+fi
+if [ "$RC_INS" = "0" ] && [ -f /lib/modules/nvidia-modeset.ko ]; then
+    /bin/busybox insmod /lib/modules/nvidia-modeset.ko || echo "[init] WARN: insmod nvidia-modeset.ko failed"
+    [ -e /dev/nvidia-modeset ] || /bin/busybox mknod -m 666 /dev/nvidia-modeset c 195 254
 fi
 
 # Compute mode: load virtio-blk + ext4 if compute disk or virtio-console is attached
@@ -193,6 +211,7 @@ fi
 /bin/busybox sync
 /bin/busybox umount /opt/nvgpu 2>/dev/null || true
 /bin/busybox umount /mnt/host 2>/dev/null || true
+/bin/busybox rmmod nvidia-modeset 2>/dev/null || true
 /bin/busybox rmmod nvidia-uvm 2>/dev/null || true
 /bin/busybox rmmod nvidia 2>/dev/null || true
 /bin/busybox rmmod nvbridge 2>/dev/null || true
@@ -342,6 +361,15 @@ exit 0
     cb.add_symlink("usr/lib/aarch64-linux-gnu/libGLX_nvidia.so.0", "libGLX_nvidia.so.620.85.02")
     cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL_nvidia.so.0", "libEGL_nvidia.so.620.85.02")
     cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL.so.1", "libEGL.so.1.1.0")
+    if (VENDOR / "libEGL.so.1.1.0").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL.so", "libEGL.so.1")
+    if (VENDOR / "libOpenGL.so.0").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libOpenGL.so", "libOpenGL.so.0")
+    if (VENDOR / "libGLX.so.0").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libGLX.so", "libGLX.so.0")
+    if (VENDOR / "libGL.so.1.7.0").exists():
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libGL.so.1", "libGL.so.1.7.0")
+        cb.add_symlink("usr/lib/aarch64-linux-gnu/libGL.so", "libGL.so.1")
     if (daemon_mode or d3d12_test) and (VENDOR / "libcuda.so.620.85.02").exists():
         cb.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so.1", "libcuda.so.620.85.02")
         cb.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so", "libcuda.so.1")
@@ -349,12 +377,42 @@ exit 0
         cb.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so.1", "libnvidia-ptxjitcompiler.so.620.85.02")
     if daemon_mode and (VENDOR / "libnvidia-ml.so.620.85.02").exists():
         cb.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1", "libnvidia-ml.so.620.85.02")
+
+    # Optional OptiX & hardware media (NVENC / NVDEC / OpticalFlow / RTcore) guest libraries
+    if daemon_mode or d3d12_test:
+        for base in ("libnvoptix", "libnvidia-encode", "libnvcuvid", "libnvidia-opticalflow", "libnvidia-rtcore"):
+            matches = sorted(
+                p.name for p in nv_libs
+                if p.name == f"{base}.so" or p.name.startswith(f"{base}.so.")
+            )
+            if not matches:
+                continue
+            # Prefer a versioned file (e.g. libnvoptix.so.620.85.02) as the symlink target
+            versioned = [m for m in matches if m not in (f"{base}.so", f"{base}.so.1")]
+            soname1 = f"{base}.so.1"
+            soname0 = f"{base}.so"
+            target1 = versioned[-1] if versioned else matches[-1]
+            if soname1 not in matches and target1 != soname1:
+                cb.add_symlink(f"usr/lib/aarch64-linux-gnu/{soname1}", target1)
+            if soname0 not in matches:
+                cb.add_symlink(f"usr/lib/aarch64-linux-gnu/{soname0}",
+                               soname1 if (soname1 in matches or target1 != soname0) else target1)
+
+    if (daemon_mode or d3d12_test) and (VENDOR / "nvoptix.bin").exists():
+        cb.add_file("usr/share/nvidia/nvoptix.bin",
+                    (VENDOR / "nvoptix.bin").read_bytes(), 0o644)
+
+    if (VENDOR / "nvidia_icd.json").exists():
+        icd_bytes = (VENDOR / "nvidia_icd.json").read_bytes()
+        cb.add_file("etc/vulkan/icd.d/nvidia_icd.json", icd_bytes, 0o644)
+        cb.add_file("usr/share/vulkan/icd.d/nvidia_icd.json", icd_bytes, 0o644)
+
     if (VENDOR / "10_nvidia.json").exists():
         cb.add_file("usr/share/glvnd/egl_vendor.d/10_nvidia.json",
                     (VENDOR / "10_nvidia.json").read_bytes(), 0o644)
 
     if gpu_mode:
-        kos = ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko") if (daemon_mode or d3d12_test) else ("nvbridge.ko", "nvidia.ko", "nvidia-modeset.ko")
+        kos = ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko", "nvidia-modeset.ko") if (daemon_mode or d3d12_test) else ("nvbridge.ko", "nvidia.ko", "nvidia-modeset.ko")
         for ko in kos:
             p = MODULES / ko
             if p.exists():

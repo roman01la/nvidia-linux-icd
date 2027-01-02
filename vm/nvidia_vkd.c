@@ -551,9 +551,13 @@ struct nv_sem_slot {
    struct vkd_dev_state *ds;
    VkSemaphore           sem;
    void                 *d3d12_fence;
+   void                 *cu_event;
+   uint64_t              cu_armed_seq;
+   uint64_t              cu_session_id;
    uint64_t              val;
    bool                  active;
    bool                  is_d3d12_fence;
+   bool                  is_cu_event;
 };
 static pthread_mutex_t    g_sem_mtx = PTHREAD_MUTEX_INITIALIZER;
 static struct nv_sem_slot g_sem_slots[NV_BRIDGE_SEM_MAX];
@@ -562,6 +566,14 @@ static uint32_t           g_sem_hi = 0;
 static inline void sem_pool_write(uint32_t sid, uint64_t v) {
    if (g_bridge && sid < NV_BRIDGE_SEM_MAX) {
       __atomic_store_n((uint64_t *)(g_bridge + NV_BRIDGE_SEM_OFF + (size_t)sid * 16U), v, __ATOMIC_RELEASE);
+   }
+}
+
+static inline void sem_pool_write_with_err(uint32_t sid, uint64_t v, int32_t err) {
+   if (g_bridge && sid < NV_BRIDGE_SEM_MAX) {
+      uint8_t *base = g_bridge + NV_BRIDGE_SEM_OFF + (size_t)sid * 16U;
+      __atomic_store_n((int32_t *)(base + 8U), err, __ATOMIC_RELAXED);
+      __atomic_store_n((uint64_t *)base, v, __ATOMIC_RELEASE);
    }
 }
 
@@ -689,17 +701,129 @@ void nv_vkd_fence_slot_update(void *d3d12_fence, uint64_t val) {
    if (changed) sem_pool_notify_host();
 }
 
+static volatile uint32_t g_cu_event_burst = 0;
+
+uint32_t nv_vkd_cu_event_slot_alloc(uint64_t session_id, void *cu_event) {
+   if (!cu_event) return UINT32_MAX;
+   pthread_mutex_lock(&g_sem_mtx);
+   uint32_t sid = UINT32_MAX;
+   for (uint32_t i = 0; i < NV_BRIDGE_SEM_MAX; i++) {
+      if (!g_sem_slots[i].active) {
+         memset(&g_sem_slots[i], 0, sizeof(g_sem_slots[i]));
+         g_sem_slots[i].cu_event = cu_event;
+         g_sem_slots[i].cu_session_id = session_id;
+         g_sem_slots[i].is_cu_event = true;
+         g_sem_slots[i].active = true;
+         if (i + 1U > g_sem_hi) g_sem_hi = i + 1U;
+         sem_pool_write_with_err(i, 0ULL, 0);
+         sid = i;
+         break;
+      }
+   }
+   pthread_mutex_unlock(&g_sem_mtx);
+   return sid;
+}
+
+void nv_vkd_cu_event_slot_arm(uint32_t sid, void *cu_event, uint64_t seq) {
+   if (sid >= NV_BRIDGE_SEM_MAX || !cu_event || seq == 0) return;
+   pthread_mutex_lock(&g_sem_mtx);
+   struct nv_sem_slot *s = &g_sem_slots[sid];
+   if (s->active && s->is_cu_event && s->cu_event == cu_event) {
+      if (seq > s->cu_armed_seq) s->cu_armed_seq = seq;
+   }
+   pthread_mutex_unlock(&g_sem_mtx);
+   __atomic_store_n(&g_cu_event_burst, 400U, __ATOMIC_RELEASE);
+}
+
+void nv_vkd_cu_event_slot_complete(uint32_t sid, void *cu_event, uint64_t seq, int32_t cu_err) {
+   if (sid >= NV_BRIDGE_SEM_MAX || !cu_event || seq == 0) return;
+   bool changed = false;
+   pthread_mutex_lock(&g_sem_mtx);
+   struct nv_sem_slot *s = &g_sem_slots[sid];
+   if (s->active && s->is_cu_event && s->cu_event == cu_event) {
+      if (seq > s->cu_armed_seq) s->cu_armed_seq = seq;
+      if (seq > s->val) {
+         s->val = seq;
+         sem_pool_write_with_err(sid, seq, cu_err);
+         changed = true;
+      }
+   }
+   pthread_mutex_unlock(&g_sem_mtx);
+   if (changed) sem_pool_notify_host();
+}
+
+void nv_vkd_cu_event_slot_free(void *cu_event) {
+   if (!cu_event) return;
+   pthread_mutex_lock(&g_sem_mtx);
+   for (uint32_t i = 0; i < g_sem_hi; i++) {
+      if (g_sem_slots[i].active && g_sem_slots[i].is_cu_event && g_sem_slots[i].cu_event == cu_event) {
+         g_sem_slots[i].active = false;
+         g_sem_slots[i].is_cu_event = false;
+         g_sem_slots[i].cu_event = NULL;
+         break;
+      }
+   }
+   while (g_sem_hi > 0 && !g_sem_slots[g_sem_hi - 1U].active) g_sem_hi--;
+   pthread_mutex_unlock(&g_sem_mtx);
+}
+
+void nv_vkd_cu_event_slot_free_session(uint64_t session_id) {
+   pthread_mutex_lock(&g_sem_mtx);
+   for (uint32_t i = 0; i < g_sem_hi; i++) {
+      if (g_sem_slots[i].active && g_sem_slots[i].is_cu_event &&
+          g_sem_slots[i].cu_session_id == session_id) {
+         g_sem_slots[i].active = false;
+         g_sem_slots[i].is_cu_event = false;
+         g_sem_slots[i].cu_event = NULL;
+      }
+   }
+   while (g_sem_hi > 0 && !g_sem_slots[g_sem_hi - 1U].active) g_sem_hi--;
+   pthread_mutex_unlock(&g_sem_mtx);
+}
+
+void nv_vkd_cu_events_refresh(void) {
+   bool changed = false;
+   pthread_mutex_lock(&g_sem_mtx);
+   uint32_t hi = g_sem_hi;
+   for (uint32_t i = 0; i < hi; i++) {
+      struct nv_sem_slot *s = &g_sem_slots[i];
+      if (!s->active || !s->is_cu_event || !s->cu_event || s->cu_armed_seq <= s->val) continue;
+      int32_t q = cuda_vkd_poll_event(s->cu_event);
+      if (q != 600 /* CUDA_ERROR_NOT_READY */) {
+         s->val = s->cu_armed_seq;
+         sem_pool_write_with_err(i, s->val, q);
+         changed = true;
+      }
+   }
+   pthread_mutex_unlock(&g_sem_mtx);
+   if (changed) sem_pool_notify_host();
+}
+
 static void *sem_poller_thread_main(void *arg) {
    (void)arg;
    int active_burst = 0;
    while (!g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE)) {
       bool any_changed = false;
       bool any_active = false;
+      uint32_t cu_b = __atomic_exchange_n(&g_cu_event_burst, 0U, __ATOMIC_ACQ_REL);
+      if ((int)cu_b > active_burst) active_burst = (int)cu_b;
       pthread_mutex_lock(&g_sem_mtx);
       uint32_t hi = g_sem_hi;
       for (uint32_t i = 0; i < hi; i++) {
          struct nv_sem_slot *s = &g_sem_slots[i];
          if (!s->active) continue;
+         if (s->is_cu_event && s->cu_event) {
+            if (s->cu_armed_seq > s->val) {
+               any_active = true;
+               int32_t q = cuda_vkd_poll_event(s->cu_event);
+               if (q != 600 /* CUDA_ERROR_NOT_READY */) {
+                  s->val = s->cu_armed_seq;
+                  sem_pool_write_with_err(i, s->val, q);
+                  any_changed = true;
+               }
+            }
+            continue;
+         }
          if (s->is_d3d12_fence && s->d3d12_fence) {
             any_active = true;
             uint64_t v = d3d12_vkd_fence_get_completed(s->d3d12_fence);
@@ -2775,6 +2899,12 @@ static void handle_vk_call(struct vkd_client *c, struct nv_bridge_chan_hdr *ch,
       if (fences != stack_f) free(fences);
       break;
    }
+   case VK_THUNK_FN_vkSetDebugUtilsObjectNameEXT:
+   case VK_THUNK_FN_vkSetDebugUtilsObjectTagEXT: {
+      /* Host dispatchable handles in objectHandle are client-local pointers; never pass to guest ICD. */
+      vrh.ret_val = VK_SUCCESS;
+      break;
+   }
    default: {
       struct vkd_dev_state *ds = first_dev(c);
       int rc = vkd_gen_dispatch(c, ds ? &ds->procs : &c->inst_procs, call_hdr.opcode, body, blen, &resp, &vrh.ret_val);
@@ -4252,11 +4382,15 @@ int main(void) {
       return 1;
    }
 
-   /* Spawn 16 concurrent RPC channel workers + NVML telemetry thread */
+   /* Spawn 16 concurrent RPC channel workers (8 MiB stack for LLVM/OptiX JIT) + NVML telemetry thread */
+   pthread_attr_t chan_attr;
+   pthread_attr_init(&chan_attr);
+   pthread_attr_setstacksize(&chan_attr, 8U * 1024U * 1024U);
    pthread_t threads[NV_BRIDGE_NUM_CHANS];
    for (uint32_t i = 0; i < NV_BRIDGE_NUM_CHANS; i++) {
-      pthread_create(&threads[i], NULL, chan_worker_main, (void *)(uintptr_t)i);
+      pthread_create(&threads[i], &chan_attr, chan_worker_main, (void *)(uintptr_t)i);
    }
+   pthread_attr_destroy(&chan_attr);
    pthread_t tel_th, sem_th;
    pthread_create(&tel_th, NULL, telemetry_thread_main, NULL);
    pthread_create(&sem_th, NULL, sem_poller_thread_main, NULL);

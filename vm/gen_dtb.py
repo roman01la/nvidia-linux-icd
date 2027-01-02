@@ -16,6 +16,7 @@ def main():
     ap.add_argument("initrd", type=Path)
     ap.add_argument("out_dtb", type=Path)
     ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--cpus", type=int, default=10)
     ap.add_argument("--ram-mb", type=int, default=1984)
     args = ap.parse_args()
@@ -24,8 +25,9 @@ def main():
     initrd_end = INITRD_GPA + initrd_sz
     ram_size = args.ram_mb * 1024 * 1024
 
-    loglevel = "6" if args.gpu else "4"
-    quiet = "" if args.gpu else "quiet "
+    loglevel = "6" if args.verbose else "4"
+    quiet = "" if args.verbose else "quiet "
+    perf_args = "mitigations=off apparmor=0 audit=0"
 
     cpu_nodes = []
     for i in range(args.cpus):
@@ -87,7 +89,7 @@ def main():
     interrupt-parent = <&intc>;
 
     chosen {{
-        bootargs = "console=ttyAMA0 earlycon=pl011,0x0c000000 rdinit=/init {quiet}loglevel={loglevel} pci=pcie_bus_perf{cma_arg}";
+        bootargs = "console=ttyAMA0 earlycon=pl011,0x0c000000 rdinit=/init {quiet}loglevel={loglevel} {perf_args} pci=pcie_bus_perf{cma_arg}";
         stdout-path = "/pl011@c000000";
         linux,initrd-start = <0x0 {hex(INITRD_GPA)}>;
         linux,initrd-end = <0x0 {hex(initrd_end)}>;
