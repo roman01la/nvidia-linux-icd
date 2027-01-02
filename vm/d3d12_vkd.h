@@ -11,6 +11,7 @@ bool nv_vkd_cma_alloc(uint64_t req_size, uint32_t *out_slab, uint64_t *out_sub_o
                       uint64_t *out_g_ram_off, void **out_host_ptr, uint64_t *out_aligned_sz);
 void nv_vkd_cma_free(uint32_t slab_idx, uint64_t sub_off, uint64_t size);
 bool nv_vkd_cma_ptr_to_gram_off(const void *ptr, uint64_t *out_g_ram_off);
+bool nv_vkd_gpa_to_gram_off(uint64_t gpa, uint64_t *out_g_ram_off);
 
 uint32_t nv_vkd_fence_slot_alloc(void *d3d12_fence, uint64_t init_val);
 void     nv_vkd_fence_slot_free(void *d3d12_fence);

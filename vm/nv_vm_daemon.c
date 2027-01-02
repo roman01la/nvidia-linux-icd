@@ -6,7 +6,6 @@
  *   - 0x4_0000_0000 (63 MiB): 8 concurrent lock-free RPC channels + 24 MiB big buf
  *   - 0x4_03F0_0000 (65 MiB): g_ring_fd (exact 64.25 MiB SPSC command ring slab)
  *   - 0x8000_0000 (2016 MiB): g_ram_fd (exact 1:1 DART RAM holding zero-copy CMA slabs)
- *   - Direct macOS ARM64 libvkd3d_shader_arm64.dylib offload for DXIL -> SPIR-V
  */
 
 #include "nv_vm_daemon.h"
@@ -16,12 +15,9 @@
 
 #include <Hypervisor/Hypervisor.h>
 #include <ctype.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <libgen.h>
 #include <limits.h>
-#include <mach-o/dyld.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -34,8 +30,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-typedef int (*pfn_vkd3d_compile_host)(const uint8_t *, uint32_t, uint8_t **, uint32_t *);
 
 static char                       g_sock_path[256] = {0};
 static int                        g_listen_fd = -1;
@@ -75,11 +69,6 @@ static pthread_cond_t             g_cli_cond = PTHREAD_COND_INITIALIZER;
 static int                        g_cli_socks[MAX_CLIENTS];
 static int                        g_cli_cnt = 0;
 
-/* Optional native macOS ARM64 vkd3d-shader DXIL -> SPIR-V compiler */
-static void                      *g_vkd3d_lib = NULL;
-static pfn_vkd3d_compile_host     g_vkd3d_dxil = NULL;
-static pfn_vkd3d_compile_host     g_vkd3d_dxil_export = NULL;
-
 _Static_assert(sizeof(struct nv_bridge_ctrl_hdr) == sizeof(struct nvk_vkd_direct_ctrl_hdr), "direct ctrl hdr size mismatch");
 _Static_assert(offsetof(struct nv_bridge_ctrl_hdr, host_stop) == 12, "host_stop offset mismatch");
 _Static_assert(offsetof(struct nv_bridge_ctrl_hdr, chan_mask) == offsetof(struct nvk_vkd_direct_ctrl_hdr, chan_mask), "chan_mask offset mismatch");
@@ -87,42 +76,6 @@ _Static_assert(offsetof(struct nv_bridge_ctrl_hdr, guest_wake_mask) == 40, "gues
 _Static_assert(offsetof(struct nv_bridge_ctrl_hdr, guest_wake_mask) == offsetof(struct nvk_vkd_direct_ctrl_hdr, guest_wake_mask), "direct guest_wake_mask offset mismatch");
 _Static_assert(sizeof(struct nv_bridge_chan_hdr) == sizeof(struct nvk_vkd_direct_chan_hdr), "direct chan hdr size mismatch");
 _Static_assert(offsetof(struct nv_bridge_chan_hdr, host_sleeping) == offsetof(struct nvk_vkd_direct_chan_hdr, host_sleeping), "host_sleeping offset mismatch");
-
-static void load_vkd3d_shader_lib(void) {
-    const char *env = getenv("NVK_VKD_VKD3D_SHADER_LIB");
-    if (env && strcmp(env, "/nonexistent") == 0) return;
-    char rel_buf[PATH_MAX] = {0};
-    char exe_buf[PATH_MAX] = {0};
-    uint32_t exe_sz = sizeof(exe_buf);
-    if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
-        char real_exe[PATH_MAX] = {0};
-        const char *ep = realpath(exe_buf, real_exe) ? real_exe : exe_buf;
-        char dir_tmp[PATH_MAX];
-        snprintf(dir_tmp, sizeof(dir_tmp), "%s", ep);
-        char *bdir = dirname(dir_tmp);
-        snprintf(rel_buf, sizeof(rel_buf), "%s/../../win-stack/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib", bdir);
-    }
-    const char *candidates[] = {
-        env,
-        rel_buf[0] ? rel_buf : NULL,
-        "../win-stack/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib",
-    };
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (!candidates[i] || !candidates[i][0]) continue;
-        g_vkd3d_lib = dlopen(candidates[i], RTLD_NOW);
-        if (g_vkd3d_lib) {
-            g_vkd3d_dxil = (pfn_vkd3d_compile_host)dlsym(g_vkd3d_lib, "vkd3d_arm64_host_compile_dxil");
-            g_vkd3d_dxil_export = (pfn_vkd3d_compile_host)dlsym(g_vkd3d_lib, "vkd3d_arm64_host_compile_dxil_export");
-            if (!g_vkd3d_dxil) g_vkd3d_dxil = (pfn_vkd3d_compile_host)dlsym(g_vkd3d_lib, "vkd3d_arm64_compile_dxil");
-            if (g_vkd3d_dxil) {
-                fprintf(stderr, "[nv-vm-daemon] Loaded native ARM64 vkd3d-shader: %s\n", candidates[i]);
-                return;
-            }
-            dlclose(g_vkd3d_lib);
-            g_vkd3d_lib = NULL;
-        }
-    }
-}
 
 static volatile uint32_t g_spi_pending = 0;
 
@@ -654,7 +607,7 @@ static void *client_thread_main(void *arg) {
                 .server_is_arm64 = 1U,
                 .server_translated = 0U,
                 .has_host_bridge = 0U,
-                .has_vkd3d_shader = g_vkd3d_dxil ? 1U : 0U,
+                .has_vkd3d_shader = 0U,
                 .session_id = sid,
             };
             struct nvk_vkd_hdr rh = { NVK_VKD_MAGIC, NVK_VKD_OP_HELLO, sizeof(resp), 0 };
@@ -722,17 +675,6 @@ static void *client_thread_main(void *arg) {
         case NVK_VKD_OP_BRIDGE_DUP_SEM_POOL: {
             struct nvk_vkd_hdr rh = { NVK_VKD_MAGIC, hdr.op, 0, -ENOTSUP };
             nvk_vkd_send_msg(fd, &rh, NULL, -1);
-            break;
-        }
-        case NVK_VKD_OP_VKD3D_COMPILE_DXIL:
-        case NVK_VKD_OP_VKD3D_COMPILE_DXIL_EXPORT: {
-            pfn_vkd3d_compile_host fn = (hdr.op == NVK_VKD_OP_VKD3D_COMPILE_DXIL)
-                ? g_vkd3d_dxil : g_vkd3d_dxil_export;
-            uint8_t *out_buf = NULL; uint32_t out_len = 0;
-            int st = fn ? fn(buf, hdr.payload_len, &out_buf, &out_len) : -ENOSYS;
-            struct nvk_vkd_hdr rh = { NVK_VKD_MAGIC, hdr.op, st == 0 ? out_len : 0, st };
-            nvk_vkd_send_msg(fd, &rh, st == 0 ? out_buf : NULL, -1);
-            free(out_buf);
             break;
         }
         case NVK_VKD_OP_SETUP_DEV_RING:
@@ -836,7 +778,6 @@ static void *accept_thread_main(void *arg) {
 int nv_daemon_init(const char *sock_path, int ram_fd, uint64_t ram_base, uint64_t ram_size) {
     strncpy(g_sock_path, sock_path, sizeof(g_sock_path) - 1);
     g_ram_fd = ram_fd;
-    load_vkd3d_shader_lib();
 
     /* 1. Control + 8 RPC channels + 24 MiB big buf (63 MiB POSIX shm @ 0x4_0000_0000)
      *    Backed by shm_open(MAP_SHARED) so Wine can map it directly for zero-AF_UNIX RPC! */
@@ -868,8 +809,18 @@ int nv_daemon_init(const char *sock_path, int ram_fd, uint64_t ram_base, uint64_
         static const char *const k_fwd_env[] = {
             "NV_D3D12_WSI_PACK",
             "NV_D3D12_WSI_PACK_422",
+            "NVK_VKD_WSI_PACK",
+            "NVK_VKD_WSI_PACK_422",
+            "NV_D3D12_CL_WORKERS",
             "NV_D3D12_SH_INLINE_KB",
             "NV_D3D12_SH_THREADS",
+            "NV_D3D12_SHADOW_DH",
+            "NV_D3D12_DH_VIRT_THRESH_MB",
+            "NV_D3D12_SHADOW_CBV",
+            "NV_D3D12_SHADOW_CCBV",
+            "NV_D3D12_SHADOW_CSRV",
+            "NV_D3D12_SHADOW_VB",
+            "NVGPU_PERF_LOCK",
             "NV_D3D12_PROF",
             "VKD3D_CONFIG",
             "VKD3D_DEBUG",
@@ -988,5 +939,4 @@ void nv_daemon_shutdown(void) {
         if (g_ctrl_shm) { munmap(g_ctrl_shm, (size_t)NV_BRIDGE_CTRL_SIZE); g_ctrl_shm = NULL; g_ctrl = NULL; }
         if (g_ctrl_fd >= 0) { close(g_ctrl_fd); g_ctrl_fd = -1; }
     }
-    if (g_vkd3d_lib) { dlclose(g_vkd3d_lib); g_vkd3d_lib = NULL; }
 }
