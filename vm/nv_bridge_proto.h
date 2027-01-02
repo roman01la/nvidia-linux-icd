@@ -48,6 +48,7 @@
 #define NV_CHAN_RESP_READY     2U
 
 /* Special internal bridge ops (in addition to NVK_VKD_OP_* from vk_thunk_proto.h) */
+#define NV_BRIDGE_OP_CUDA_CALL    50U
 #define NV_BRIDGE_OP_SHUTDOWN     0xFFFF0001U
 #define NV_BRIDGE_OP_CLIENT_CLOSE 0xFFFF0002U
 #define NV_BRIDGE_OP_CACHE_PUT    0xFFFF0010U

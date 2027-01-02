@@ -10,7 +10,7 @@ VKD3D_ARM64 = $(BUILD)/vkd3d-arm64-linux
 
 BUILD = build
 
-all: $(BUILD)/nv-vm $(BUILD)/nvgpu-exec $(BUILD)/nvgpu-guestd $(BUILD)/nvidia-vkd $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos
+all: $(BUILD)/nv-vm $(BUILD)/nvgpu-exec $(BUILD)/nvgpu-guestd $(BUILD)/nvidia-vkd $(BUILD)/libcuda.dylib $(BUILD)/test_m2_gpu $(BUILD)/test_m3_vk_linux $(BUILD)/test_m3_vk_macos
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -20,7 +20,7 @@ $(BUILD)/nv-vm: vm/nv_vm.c vm/nv_vm_daemon.c vm/nv_vm_daemon.h vm/nv_bridge_prot
                 vm/virtio_pci.c vm/virtio_pci.h vm/virtio_blk.c vm/virtio_fs.c vm/virtio_console.c \
                 vm/nv_compute_host.c vm/nv_compute_host.h vm/nv_compute_proto.h \
                 vm/nv_vm.entitlements $(KEXT_ROOT)/userspace/nvgpu_client.c | $(BUILD)
-	$(CC) -arch arm64 -O2 -Wall -Wextra -Wno-unused-function \
+	$(CC) -arch arm64 -O2 -Wall -Wextra -Wno-unused-function -Wno-gnu-variable-sized-type-not-at-end \
 	  -Ivm -I$(THUNK_ROOT) -I$(KEXT_ROOT)/userspace -I$(KEXT_ROOT)/include \
 	  vm/nv_vm.c vm/nv_vm_daemon.c vm/virtio_pci.c vm/virtio_blk.c vm/virtio_fs.c vm/virtio_console.c vm/nv_compute_host.c \
 	  $(KEXT_ROOT)/userspace/nvgpu_client.c \
@@ -34,7 +34,7 @@ $(BUILD)/nvgpu-guestd: vm/nvgpu_guestd.c vm/nv_compute_proto.h | $(BUILD)
 	$(ZIG) cc -target aarch64-linux-gnu.2.36 -O2 -s -Wall -Wextra -Wno-unused-parameter \
 	  -Ivm vm/nvgpu_guestd.c -lutil -lpthread -o $@
 
-$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_ycocg_tile4x4_spv.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h $(D3D12_PROXY_ROOT)/d3d12_vm_ser.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
+$(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/cuda_vkd.c vm/cuda_vkd.h vm/nv_cuda_proto.h vm/wsi_pack_ycocg_tile4x4_spv.h $(D3D12_PROXY_ROOT)/d3d12_vm_proto.h $(D3D12_PROXY_ROOT)/d3d12_vm_ser.h vm/vk_thunk_ring_linux.h vm/nv_bridge_proto.h linux-guest/nvbridge/nvbridge.h $(THUNK_ROOT)/build/gen/gen_vk_thunk_server.inc $(THUNK_ROOT)/build/gen/gen_vk_thunk_ops.h $(VKD3D_ARM64)/libs/vkd3d/libvkd3d-proton.a | $(BUILD)
 	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers -Wno-gnu-variable-sized-type-not-at-end \
 	  -DVK_ENABLE_BETA_EXTENSIONS \
 	  -Ivm -Ilinux-guest/nvbridge -I$(D3D12_PROXY_ROOT) -I$(THUNK_ROOT) -I$(THUNK_ROOT)/build/gen -I$(MESA_ROOT)/include -I$(MESA_ROOT)/src/vulkan/wsi \
@@ -42,8 +42,10 @@ $(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_y
 	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers \
 	  -Ivm -I$(D3D12_PROXY_ROOT) -I$(VKD3D_ARM64)/include -I$(VKD3D_SRC)/include -I$(VKD3D_ARM64)/libs/vkd3d-common/libvkd3d_common.a.p -I$(VKD3D_SRC)/khronos/Vulkan-Headers/include -I$(MESA_ROOT)/src/vulkan/wsi \
 	  vm/d3d12_vkd.c -o $(BUILD)/d3d12_vkd.o
+	$(ZIG) cc -target aarch64-linux-gnu.2.36 -g -O2 -c -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-field-initializers \
+	  -Ivm vm/cuda_vkd.c -o $(BUILD)/cuda_vkd.o
 	$(ZIG) c++ -target aarch64-linux-gnu.2.36 -g -O2 \
-	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o \
+	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o $(BUILD)/cuda_vkd.o \
 	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/main.c.o \
 	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/debug.c.o \
 	  -Wl,--start-group \
@@ -56,7 +58,7 @@ $(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_y
 	  -Wl,--end-group \
 	  -ldl -lm -lpthread -o $(BUILD)/nvidia-vkd.sym
 	$(ZIG) c++ -target aarch64-linux-gnu.2.36 -O2 -s \
-	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o \
+	  $(BUILD)/nvidia_vkd.o $(BUILD)/d3d12_vkd.o $(BUILD)/cuda_vkd.o \
 	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/main.c.o \
 	  $(VKD3D_ARM64)/libs/d3d12core/libvkd3d-proton-d3d12core.so.p/debug.c.o \
 	  -Wl,--start-group \
@@ -68,6 +70,18 @@ $(BUILD)/nvidia-vkd: vm/nvidia_vkd.c vm/d3d12_vkd.c vm/d3d12_vkd.h vm/wsi_pack_y
 	  $(VKD3D_ARM64)/subprojects/dxil-spirv/subprojects/dxbc-spirv/libdxbc_spv.a \
 	  -Wl,--end-group \
 	  -ldl -lm -lpthread -o $@
+
+# Universal macOS libcuda.dylib (arm64 + x86_64) proxying real CUDA 13 Driver API over nv-vm
+$(BUILD)/libcuda.dylib: client/libcuda_macos.c vm/nv_cuda_proto.h vm/nv_bridge_proto.h $(THUNK_ROOT)/vk_thunk_proto.h | $(BUILD)
+	$(CC) -arch arm64 -O2 -Wall -Wextra -Wno-unused-function -Wno-gnu-variable-sized-type-not-at-end -dynamiclib \
+	  -Ivm -I$(THUNK_ROOT) client/libcuda_macos.c -lpthread \
+	  -install_name @rpath/libcuda.dylib -o $(BUILD)/libcuda_arm64.dylib
+	$(CC) -arch x86_64 -O2 -Wall -Wextra -Wno-unused-function -Wno-gnu-variable-sized-type-not-at-end -dynamiclib \
+	  -Ivm -I$(THUNK_ROOT) client/libcuda_macos.c -lpthread \
+	  -install_name @rpath/libcuda.dylib -o $(BUILD)/libcuda_x86_64.dylib
+	lipo -create $(BUILD)/libcuda_arm64.dylib $(BUILD)/libcuda_x86_64.dylib -output $@
+	ln -sf libcuda.dylib $(BUILD)/libcuda.1.dylib
+	codesign -f -s - $@
 
 $(BUILD)/m3_shaders.h: vm/gen_m3_shaders.py | $(BUILD)
 	python3 vm/gen_m3_shaders.py $@
@@ -107,7 +121,7 @@ test-gpu: $(BUILD)/nv-vm $(BUILD)/nv_vm_gpu.dtb $(BUILD)/initrd_gpu.cpio
 test-m3: $(BUILD)/nv-vm $(BUILD)/nv_vm_m3.dtb $(BUILD)/initrd_m3.cpio
 	./$(BUILD)/nv-vm linux-guest/kernel/Image $(BUILD)/nv_vm_m3.dtb $(BUILD)/initrd_m3.cpio --gpu
 
-daemon-assets: $(BUILD)/nv-vm $(BUILD)/nvgpu-exec $(BUILD)/nvgpu-guestd $(BUILD)/nvidia-vkd $(BUILD)/nv_vm_vkd.dtb $(BUILD)/initrd_vkd.cpio
+daemon-assets: $(BUILD)/nv-vm $(BUILD)/nvgpu-exec $(BUILD)/nvgpu-guestd $(BUILD)/nvidia-vkd $(BUILD)/libcuda.dylib $(BUILD)/nv_vm_vkd.dtb $(BUILD)/initrd_vkd.cpio
 
 clean:
 	rm -rf $(BUILD)

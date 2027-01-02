@@ -24,6 +24,7 @@
 #include "nvbridge.h"
 #include "d3d12_vkd.h"
 #include "d3d12_vm_proto.h"
+#include "cuda_vkd.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -760,6 +761,7 @@ static struct vkd_client *get_or_create_session(uint64_t sid) {
 static void destroy_dev_state(struct vkd_dev_state *ds);
 
 static void destroy_session(uint64_t sid) {
+   cuda_vkd_destroy_session(sid);
    struct vkd_client *c = NULL;
    pthread_mutex_lock(&g_sess_mtx);
    for (int i = 0; i < VKD_MAX_SESSIONS; i++) {
@@ -1796,10 +1798,11 @@ static void chan_finish(struct nv_bridge_chan_hdr *ch, uint8_t *pay_buf,
    if (resp_len > 0 && resp_data) {
       if (resp_len <= NV_BRIDGE_CHAN_MAX_PAY) {
          ch->use_big = 0;
-         memcpy(pay_buf, resp_data, resp_len);
+         if (resp_data != pay_buf) memcpy(pay_buf, resp_data, resp_len);
       } else if (resp_len <= NV_BRIDGE_BIG_SIZE) {
          ch->use_big = 1;
-         memcpy(g_bridge + NV_BRIDGE_BIG_OFF, resp_data, resp_len);
+         uint8_t *big = g_bridge + NV_BRIDGE_BIG_OFF;
+         if (resp_data != big) memcpy(big, resp_data, resp_len);
       } else {
          ch->status = -E2BIG;
          ch->resp_len = 0;
@@ -1810,6 +1813,69 @@ static void chan_finish(struct nv_bridge_chan_hdr *ch, uint8_t *pay_buf,
    __atomic_store_n(&ch->state, NV_CHAN_RESP_READY, __ATOMIC_SEQ_CST);
    if (__atomic_load_n(&ch->host_sleeping, __ATOMIC_SEQ_CST))
       nvbridge_kick_host(0x200U | chan_id_of(ch));
+}
+
+bool nv_vkd_cma_suballoc(uint64_t size, uint32_t *out_slab, uint64_t *out_sub_off,
+                         uint64_t *out_g_ram_off, void **out_va, uint64_t *out_aligned_sz) {
+   return cma_suballoc(size, out_slab, out_sub_off, out_g_ram_off, out_va, out_aligned_sz);
+}
+
+void nv_vkd_chan_finish(struct nv_bridge_chan_hdr *ch, uint8_t *pay_buf,
+                        int32_t status, const void *resp, uint32_t rlen,
+                        uint32_t fd_kind) {
+   chan_finish(ch, pay_buf, status, resp, rlen, fd_kind);
+}
+
+int nv_vkd_export_vk_mem_fd(uint64_t session_id, uint64_t vk_mem, int *out_fd) {
+   if (!out_fd) return -EINVAL;
+   *out_fd = -1;
+   struct vkd_client *c = get_or_create_session(session_id);
+   if (!c) return -ENOENT;
+   pthread_rwlock_rdlock(&c->devs_lock);
+   int rc = -ENOENT;
+   for (struct vkd_dev_state *ds = c->devs; ds; ds = ds->next) {
+      PFN_vkGetMemoryFdKHR pfn = (PFN_vkGetMemoryFdKHR)g_be.gipa(c->inst, "vkGetMemoryFdKHR");
+      if (!pfn) continue;
+      VkMemoryGetFdInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+         .memory = (VkDeviceMemory)(uintptr_t)vk_mem,
+         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+      };
+      int fd = -1;
+      if (pfn(ds->dev, &info, &fd) == VK_SUCCESS && fd >= 0) {
+         *out_fd = fd;
+         rc = 0;
+         break;
+      }
+   }
+   pthread_rwlock_unlock(&c->devs_lock);
+   return rc;
+}
+
+int nv_vkd_export_vk_sem_fd(uint64_t session_id, uint64_t vk_sem, int *out_fd) {
+   if (!out_fd) return -EINVAL;
+   *out_fd = -1;
+   struct vkd_client *c = get_or_create_session(session_id);
+   if (!c) return -ENOENT;
+   pthread_rwlock_rdlock(&c->devs_lock);
+   int rc = -ENOENT;
+   for (struct vkd_dev_state *ds = c->devs; ds; ds = ds->next) {
+      PFN_vkGetSemaphoreFdKHR pfn = (PFN_vkGetSemaphoreFdKHR)g_be.gipa(c->inst, "vkGetSemaphoreFdKHR");
+      if (!pfn) continue;
+      VkSemaphoreGetFdInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+         .semaphore = (VkSemaphore)(uintptr_t)vk_sem,
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+      };
+      int fd = -1;
+      if (pfn(ds->dev, &info, &fd) == VK_SUCCESS && fd >= 0) {
+         *out_fd = fd;
+         rc = 0;
+         break;
+      }
+   }
+   pthread_rwlock_unlock(&c->devs_lock);
+   return rc;
 }
 
 /* ============================================================================
@@ -4053,6 +4119,9 @@ static void *chan_worker_main(void *arg) {
       } else if (op == NV_BRIDGE_OP_CACHE_CLEAR) {
          handle_cache_clear(ch, pay_buf);
          continue;
+      } else if (op == NV_BRIDGE_OP_CUDA_CALL) {
+         cuda_vkd_handle_call(sid, ch, pay_buf, g_bridge + NV_BRIDGE_BIG_OFF, req_buf, req_len);
+         continue;
       }
 
       struct vkd_client *c = get_or_create_session(sid);
@@ -4160,6 +4229,7 @@ int main(void) {
    fprintf(stderr, "[nvidia-vkd] rtcore dlopen: %s\n", rth ? "OK" : dlerror());
    void *cuh = dlopen("libcuda.so.1", RTLD_NOW);
    fprintf(stderr, "[nvidia-vkd] libcuda dlopen: %s\n", cuh ? "OK" : dlerror());
+   if (cuh) cuda_vkd_init(cuh);
 
    /* Load unmodified NVIDIA 620.85.02 ARM64 Linux ICD */
    g_be.vk_lib = dlopen("libGLX_nvidia.so.0", RTLD_NOW | RTLD_GLOBAL);

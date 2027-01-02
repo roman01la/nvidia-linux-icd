@@ -680,6 +680,7 @@ static void *client_thread_main(void *arg) {
         case NVK_VKD_OP_SETUP_DEV_RING:
         case NVK_VKD_OP_BRIDGE_QUERY_MEM:
         case NVK_VKD_OP_VK_CALL:
+        case NV_BRIDGE_OP_CUDA_CALL:
         case NVK_VKD_OP_WSI_CREATE_SWAPCHAIN:
         case NVK_VKD_OP_WSI_ACQUIRE:
         case NVK_VKD_OP_WSI_PRESENT:
