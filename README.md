@@ -1,12 +1,12 @@
 # nvidia-linux-icd
 
-> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete hardware, macOS/Recovery OS, and gaming setup guide, or install **[`NVGPU-macOS-1.2.7-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
+> **Full Setup Guide & `.pkg` Installer:** See **[nvgpu-apple-kext/README.md](https://github.com/roman01la/nvgpu-apple-kext#readme)** for the complete hardware, macOS/Recovery OS, and gaming setup guide, or install **[`NVGPU-macOS-1.3.0-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-installer/releases/latest)** directly for a zero-toolchain setup.
 
 Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), kernel bridge (`nvbridge.ko`), and guest Vulkan/D3D12 daemon (`nvidia-vkd` + `d3d12_vkd.c`) that runs the **official NVIDIA ARM64 Linux 620.85.02 Vulkan ICD** and **native ARM64 Linux VKD3D-Proton 3.2** directly against an external **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, 12 GB GDDR7)** passed through from Apple Silicon macOS via [`NVGPUDirect.kext`](https://github.com/roman01la/nvgpu-apple-kext).
 
 This repository is part of the four-repo NVGPU stack:
 
-- **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` v1.2.4 (BAR0/ReBAR BAR1/BAR2 passthrough, DART DMA, primary ISR), GSP-RM bare-metal CUDA 13 / compute stack, and `nvgpu-brokerd`.
+- **[nvgpu-apple-kext](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` v1.3.0 (BAR0/ReBAR BAR1/BAR2 passthrough, DART DMA, primary ISR, PCIe HDA), GSP-RM bare-metal CUDA 13 / compute stack, and `nvgpu-brokerd`.
 - **nvidia-linux-icd** *(this repo)* — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`), `nvbridge.ko`, universal `libcuda.dylib`, Blackwell 9th-Gen `NVENC`/`NVDEC` + macOS `VideoToolbox` (`libnvgpu_videotoolbox.dylib`, `libnvidia-encode.dylib`, `libnvcuvid.dylib`), and `nvidia-vkd` / `d3d12_vkd.c` running official NVIDIA 620.85.02 ARM64 Vulkan + CUDA 13 + native ARM64 VKD3D-Proton 3.2.
 - **[win-stack](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, `nvcuda-shim`, and verification tests.
 - **[nvgpu-installer](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (automatic first-run runtime setup, CUDA 13 compute controls, live MetalFX / 2× FG / HUD controls, and self-updater).
@@ -36,7 +36,7 @@ flowchart TB
 
     DAEMON <-->|"Shared-memory bridge + GICv3 IRQs"| KMODS
 
-    KEXT["NVGPUDirect.kext v1.2.4 (arm64e)<br/>Stage-2 BAR0 (64M) / ReBAR BAR1 (4G) / BAR2 (32M) · 1:1 DART DMA"]
+    KEXT["NVGPUDirect.kext v1.3.0 (arm64e)<br/>Stage-2 BAR0 (64M) / ReBAR BAR1 (4G) / BAR2 (32M) · 1:1 DART DMA"]
     HW["USB4 / TB4 PCIe Gen4 x4 → NVIDIA GeForce RTX 5070 (GB205, 12 GB GDDR7)"]
     DAEMON --> KEXT --> HW
 ```
