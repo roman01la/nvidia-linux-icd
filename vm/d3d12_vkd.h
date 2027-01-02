@@ -22,6 +22,9 @@ const uint32_t *nv_vkd_wsi_pack4x4_spv(size_t *out_bytes);
 void     nv_vkd_perf_sc_open(uint32_t width, uint32_t height);
 void     nv_vkd_perf_sc_present(uint32_t width, uint32_t height);
 void     nv_vkd_perf_sc_close(uint32_t width, uint32_t height);
+void     nv_vkd_pso_queue_add(int32_t delta);
+void     nv_vkd_pso_compile_begin(uint32_t count);
+void     nv_vkd_pso_compile_end(uint32_t count);
 
 /* Entrypoints implemented by d3d12_vkd.c */
 uint64_t d3d12_vkd_fence_get_completed(void *d3d12_fence);

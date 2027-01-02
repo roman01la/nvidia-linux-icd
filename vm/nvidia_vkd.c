@@ -907,6 +907,23 @@ static void destroy_session(uint64_t sid) {
    pthread_rwlock_destroy(&c->devs_lock);
    pthread_mutex_destroy(&c->lock);
    free(c);
+
+   if (g_bridge) {
+      bool any_left = false;
+      pthread_mutex_lock(&g_sess_mtx);
+      for (int i = 0; i < VKD_MAX_SESSIONS; i++) {
+         if (g_sessions[i] != NULL) { any_left = true; break; }
+      }
+      pthread_mutex_unlock(&g_sess_mtx);
+      if (!any_left) {
+         struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+         if (__atomic_load_n(&hud->pso_active, __ATOMIC_RELAXED) == 0U &&
+             __atomic_load_n(&hud->pso_queued, __ATOMIC_RELAXED) == 0U) {
+            __atomic_store_n(&hud->pso_compiled_total, 0U, __ATOMIC_RELAXED);
+            __atomic_store_n(&hud->pso_last_ms, 0U, __ATOMIC_RELAXED);
+         }
+      }
+   }
 }
 
 static struct vkd_dev_state *find_dev(struct vkd_client *c, uint64_t h) {
@@ -1137,8 +1154,14 @@ static void *vkd_ring_worker_main(void *arg) {
                   (struct nvk_vkd_ring_rec *)(w->view.data + (rp & w->view.mask));
                if (rec->opcode != NVK_VKD_REC_WRAP && rec->opcode != NVK_VKD_REC_SYNC_MARKER && rec->payload_len > 0) {
                   int64_t rv = 0;
+                  bool is_pso = (rec->opcode == VK_THUNK_FN_vkCreateGraphicsPipelines ||
+                                 rec->opcode == VK_THUNK_FN_vkCreateComputePipelines ||
+                                 rec->opcode == VK_THUNK_FN_vkCreateRayTracingPipelinesKHR ||
+                                 rec->opcode == VK_THUNK_FN_vkCreateRayTracingPipelinesNV);
+                  if (is_pso) nv_vkd_pso_compile_begin(1U);
                   vkd_gen_dispatch(w->ds->client, &w->ds->procs, rec->opcode,
                                    (uint8_t *)(rec + 1), rec->payload_len, NULL, &rv);
+                  if (is_pso) nv_vkd_pso_compile_end(1U);
                   local_recs++;
                }
                rp += rec->rec_size;
@@ -1277,7 +1300,13 @@ static void *vkd_ring_worker_main(void *arg) {
                if (op == VK_THUNK_FN_vkCmdCuLaunchKernelNVX)
                   __atomic_fetch_add(&g_stat_cu_launches, 1, __ATOMIC_RELAXED);
                int64_t rv = 0;
+               bool is_pso = (op == VK_THUNK_FN_vkCreateGraphicsPipelines ||
+                              op == VK_THUNK_FN_vkCreateComputePipelines ||
+                              op == VK_THUNK_FN_vkCreateRayTracingPipelinesKHR ||
+                              op == VK_THUNK_FN_vkCreateRayTracingPipelinesNV);
+               if (is_pso) nv_vkd_pso_compile_begin(1U);
                vkd_gen_dispatch(w->ds->client, &w->ds->procs, op, pay, plen, NULL, &rv);
+               if (is_pso) nv_vkd_pso_compile_end(1U);
             }
             local_recs++;
          }
@@ -2907,9 +2936,15 @@ static void handle_vk_call(struct vkd_client *c, struct nv_bridge_chan_hdr *ch,
    }
    default: {
       struct vkd_dev_state *ds = first_dev(c);
+      bool is_pso = (call_hdr.opcode == VK_THUNK_FN_vkCreateGraphicsPipelines ||
+                     call_hdr.opcode == VK_THUNK_FN_vkCreateComputePipelines ||
+                     call_hdr.opcode == VK_THUNK_FN_vkCreateRayTracingPipelinesKHR ||
+                     call_hdr.opcode == VK_THUNK_FN_vkCreateRayTracingPipelinesNV);
+      if (is_pso) nv_vkd_pso_compile_begin(1U);
       int rc = vkd_gen_dispatch(c, ds ? &ds->procs : &c->inst_procs, call_hdr.opcode, body, blen, &resp, &vrh.ret_val);
       if (rc == -ENOSYS || rc == -ENOTSUP)
          rc = vkd_gen_dispatch(c, &c->inst_procs, call_hdr.opcode, body, blen, &resp, &vrh.ret_val);
+      if (is_pso) nv_vkd_pso_compile_end(1U);
       if (rc != 0) rpc_status = rc;
       break;
    }
@@ -3494,6 +3529,59 @@ void nv_vkd_perf_sc_close(uint32_t width, uint32_t height) {
    }
 }
 
+_Static_assert(offsetof(struct nv_hud_gpu_stats, pso_active) == 128U, "nv_hud_gpu_stats.pso_active offset");
+_Static_assert(offsetof(struct nv_hud_gpu_stats, guest_mono_ms) == 144U, "nv_hud_gpu_stats.guest_mono_ms offset");
+
+static inline uint32_t vkd_mono_ms_nonzero(void) {
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 1U;
+   uint64_t ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+   return ((uint32_t)ms) | 1U;
+}
+
+void nv_vkd_pso_queue_add(int32_t delta) {
+   if (!g_bridge || delta == 0) return;
+   struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+   if (delta > 0) {
+      __atomic_add_fetch(&hud->pso_queued, (uint32_t)delta, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->pso_last_ms, vkd_mono_ms_nonzero(), __ATOMIC_RELAXED);
+   } else {
+      uint32_t sub = (uint32_t)(-delta);
+      uint32_t cur = __atomic_load_n(&hud->pso_queued, __ATOMIC_RELAXED);
+      for (;;) {
+         uint32_t next = (cur > sub) ? (cur - sub) : 0U;
+         if (__atomic_compare_exchange_n(&hud->pso_queued, &cur, next,
+                                         true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+      }
+   }
+}
+
+void nv_vkd_pso_compile_begin(uint32_t count) {
+   if (!g_bridge) return;
+   if (count == 0U) count = 1U;
+   struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+   __atomic_add_fetch(&hud->pso_active, count, __ATOMIC_RELAXED);
+   __atomic_store_n(&hud->pso_last_ms, vkd_mono_ms_nonzero(), __ATOMIC_RELAXED);
+   if (__atomic_load_n(&g_perf_active_sc, __ATOMIC_RELAXED) > 0)
+      perf_extend_lease_sec(15U);
+}
+
+void nv_vkd_pso_compile_end(uint32_t count) {
+   if (!g_bridge) return;
+   if (count == 0U) count = 1U;
+   struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+   uint32_t cur = __atomic_load_n(&hud->pso_active, __ATOMIC_RELAXED);
+   for (;;) {
+      uint32_t next = (cur > count) ? (cur - count) : 0U;
+      if (__atomic_compare_exchange_n(&hud->pso_active, &cur, next,
+                                      true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+         break;
+   }
+   __atomic_add_fetch(&hud->pso_compiled_total, count, __ATOMIC_RELAXED);
+   __atomic_store_n(&hud->pso_last_ms, vkd_mono_ms_nonzero(), __ATOMIC_RELAXED);
+}
+
 static void read_guest_dma32_cma_free_mb(double *out_dma32_mb, double *out_cma_mb) {
    *out_dma32_mb = -1.0;
    *out_cma_mb = -1.0;
@@ -3617,6 +3705,7 @@ static void *telemetry_thread_main(void *arg) {
 
    while (!g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE)) {
       for (int i = 0; i < 50 && !g_stop && !__atomic_load_n(&g_ctrl->host_stop, __ATOMIC_ACQUIRE); i++) {
+         __atomic_store_n(&hud->guest_mono_ms, vkd_mono_ms_nonzero(), __ATOMIC_RELAXED);
          if (nvml_ok && perf_lock_enabled) {
             uint64_t cur_work = __atomic_load_n(&g_stat_submits, __ATOMIC_RELAXED) +
                                 __atomic_load_n(&g_stat_ring_recs, __ATOMIC_RELAXED);
@@ -4086,6 +4175,14 @@ static void handle_cache_clear(struct nv_bridge_chan_hdr *ch, uint8_t *pay_buf) 
    g_glc_restored_cnt = 0;
    g_glc_restored_bytes = 0;
    g_glc_restored_hash = 0;
+   if (g_bridge) {
+      struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+      if (__atomic_load_n(&hud->pso_active, __ATOMIC_RELAXED) == 0U &&
+          __atomic_load_n(&hud->pso_queued, __ATOMIC_RELAXED) == 0U) {
+         __atomic_store_n(&hud->pso_compiled_total, 0U, __ATOMIC_RELAXED);
+         __atomic_store_n(&hud->pso_last_ms, 0U, __ATOMIC_RELAXED);
+      }
+   }
    chan_finish(ch, pay_buf, 0, NULL, 0, NV_BRIDGE_FD_NONE);
 }
 
@@ -4323,6 +4420,15 @@ int main(void) {
    if (g_ctrl->magic != NV_BRIDGE_MAGIC) {
       fprintf(stderr, "[nvidia-vkd] ERROR: bad bridge magic=0x%08x\n", g_ctrl->magic);
       return 1;
+   }
+   {
+      struct nv_hud_gpu_stats *hud = (struct nv_hud_gpu_stats *)(g_bridge + NV_BRIDGE_HUD_OFF);
+      __atomic_store_n(&hud->pso_active, 0U, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->pso_queued, 0U, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->pso_compiled_total, 0U, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->pso_last_ms, 0U, __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->guest_mono_ms, vkd_mono_ms_nonzero(), __ATOMIC_RELAXED);
+      __atomic_store_n(&hud->magic, NV_HUD_MAGIC, __ATOMIC_RELEASE);
    }
 
    /* Apply optional host-forwarded NV_D3D12_* / VKD3D_* env vars before ICD init */

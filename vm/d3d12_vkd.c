@@ -294,7 +294,9 @@ static ID3D12PipelineState *pso_compile_job_body(uint32_t op, const uint8_t *bod
       rbuf_init(&r, body + 16U, blen - 16U); arena_init(&ar);
       D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
       if (ser_unpack_gfx_pso_desc(&r, &ar, &desc)) {
+         nv_vkd_pso_compile_begin(1U);
          HRESULT hr = ID3D12Device14_CreateGraphicsPipelineState(dev, &desc, &IID_ID3D12PipelineState, (void **)&pso);
+         nv_vkd_pso_compile_end(1U);
          if (FAILED(hr)) fprintf(stderr, "[d3d12-vkd] WARN: CREATE_GFX_PSO_ASYNC hr=0x%08x\n", (unsigned)hr);
       }
       arena_free(&ar);
@@ -303,7 +305,9 @@ static ID3D12PipelineState *pso_compile_job_body(uint32_t op, const uint8_t *bod
       rbuf_init(&r, body + 16U, blen - 16U);
       D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
       if (ser_unpack_comp_pso_desc(&r, &desc)) {
+         nv_vkd_pso_compile_begin(1U);
          HRESULT hr = ID3D12Device14_CreateComputePipelineState(dev, &desc, &IID_ID3D12PipelineState, (void **)&pso);
+         nv_vkd_pso_compile_end(1U);
          if (FAILED(hr)) fprintf(stderr, "[d3d12-vkd] WARN: CREATE_COMP_PSO_ASYNC hr=0x%08x\n", (unsigned)hr);
       }
    } else if (op == D3D12_OP_CREATE_PSO_STREAM_ASYNC) {
@@ -311,7 +315,9 @@ static ID3D12PipelineState *pso_compile_job_body(uint32_t op, const uint8_t *bod
       rbuf_init(&r, body + 16U, blen - 16U); arena_init(&ar);
       D3D12_PIPELINE_STATE_STREAM_DESC sd;
       if (ser_unpack_pso_stream(&r, &ar, &sd)) {
+         nv_vkd_pso_compile_begin(1U);
          HRESULT hr = ID3D12Device14_CreatePipelineState(dev, &sd, &IID_ID3D12PipelineState, (void **)&pso);
+         nv_vkd_pso_compile_end(1U);
          if (FAILED(hr)) fprintf(stderr, "[d3d12-vkd] WARN: CREATE_PSO_STREAM_ASYNC hr=0x%08x\n", (unsigned)hr);
       }
       arena_free(&ar);
@@ -358,6 +364,7 @@ static void *pso_worker_main(void *arg) {
       struct d3d12_pso_job *jb = g_pso_q_head;
       g_pso_q_head = jb->next;
       if (!g_pso_q_head) g_pso_q_tail = NULL;
+      nv_vkd_pso_queue_add(-1);
       pthread_mutex_unlock(&g_pso_mtx);
 
       pso_finish_popped_job(jb, false);
@@ -425,6 +432,7 @@ static void pso_async_enqueue(uint32_t op, const uint8_t *pay, uint32_t plen) {
          if (g_pso_q_tail) g_pso_q_tail->next = jb;
          else g_pso_q_head = jb;
          g_pso_q_tail = jb;
+         nv_vkd_pso_queue_add(1);
          pthread_mutex_unlock(&g_pso_mtx);
          pthread_cond_signal(&g_pso_work_cv);
          if (old_pso) IUnknown_Release((IUnknown *)old_pso);
@@ -461,6 +469,7 @@ static ID3D12PipelineState *pso_wait_slot(uint32_t slot) {
             else g_pso_q_head = cur->next;
             if (!cur->next) g_pso_q_tail = prev;
             cur->next = NULL;
+            nv_vkd_pso_queue_add(-1);
             pthread_mutex_unlock(&g_pso_mtx);
             pso_finish_popped_job(cur, true);
             pthread_mutex_lock(&g_pso_mtx);
@@ -10505,8 +10514,10 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       D3D12_GRAPHICS_PIPELINE_STATE_DESC desc;
       if (!ser_unpack_gfx_pso_desc(&r, &ar, &desc)) { arena_free(&ar); *out_hr = (int64_t)E_INVALIDARG; return 0; }
       ID3D12PipelineState *pso = NULL;
+      nv_vkd_pso_compile_begin(1U);
       HRESULT hr = ID3D12Device14_CreateGraphicsPipelineState(
          (ID3D12Device14 *)(uintptr_t)dev_h, &desc, &IID_ID3D12PipelineState, (void **)&pso);
+      nv_vkd_pso_compile_end(1U);
       *out_hr = (int64_t)hr;
       arena_free(&ar);
       uint64_t h = (uint64_t)(uintptr_t)pso;
@@ -10522,8 +10533,10 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
       if (!ser_unpack_comp_pso_desc(&r, &desc)) { *out_hr = (int64_t)E_INVALIDARG; return 0; }
       ID3D12PipelineState *pso = NULL;
+      nv_vkd_pso_compile_begin(1U);
       HRESULT hr = ID3D12Device14_CreateComputePipelineState(
          (ID3D12Device14 *)(uintptr_t)dev_h, &desc, &IID_ID3D12PipelineState, (void **)&pso);
+      nv_vkd_pso_compile_end(1U);
       *out_hr = (int64_t)hr;
       uint64_t h = (uint64_t)(uintptr_t)pso;
       uint8_t *rp = alloc_resp(8, out_resp, out_rlen);
@@ -11027,8 +11040,10 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       D3D12_PIPELINE_STATE_STREAM_DESC sd;
       if (!ser_unpack_pso_stream(&r, &ar, &sd)) { arena_free(&ar); *out_hr = (int64_t)E_INVALIDARG; return 0; }
       ID3D12PipelineState *pso = NULL;
+      nv_vkd_pso_compile_begin(1U);
       HRESULT hr = ID3D12Device14_CreatePipelineState(
          (ID3D12Device14 *)(uintptr_t)dev_h, &sd, &IID_ID3D12PipelineState, (void **)&pso);
+      nv_vkd_pso_compile_end(1U);
       *out_hr = (int64_t)hr;
       uint64_t h = (uint64_t)(uintptr_t)pso;
       uint8_t *rp = alloc_resp(8, out_resp, out_rlen);
@@ -11437,11 +11452,13 @@ static int d3d12_vkd_dispatch_rpc_inner(uint64_t session_id, uint32_t op,
       D3D12_STATE_OBJECT_DESC desc;
       if (!ser_unpack_state_object(&r, &ar, &desc)) { arena_free(&ar); *out_hr = (int64_t)E_INVALIDARG; return 0; }
       ID3D12StateObject *so = NULL;
+      nv_vkd_pso_compile_begin(1U);
       HRESULT hr = is_add
          ? ID3D12Device14_AddToStateObject((ID3D12Device14 *)(uintptr_t)dev_h, &desc,
               (ID3D12StateObject *)(uintptr_t)base_so, &IID_ID3D12StateObject, (void **)&so)
          : ID3D12Device14_CreateStateObject((ID3D12Device14 *)(uintptr_t)dev_h, &desc,
               &IID_ID3D12StateObject, (void **)&so);
+      nv_vkd_pso_compile_end(1U);
       *out_hr = (int64_t)hr;
       uint64_t out_hs[2] = { (uint64_t)(uintptr_t)so, 0ULL };
       if (SUCCEEDED(hr) && so) {

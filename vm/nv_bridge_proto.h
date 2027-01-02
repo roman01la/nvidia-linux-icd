@@ -120,6 +120,12 @@ struct nv_hud_gpu_stats {
     uint32_t          pstate;           /* 0..15 */
     uint32_t          _pad;
     char              gpu_name[64];     /* e.g. "NVIDIA GeForce RTX 5070" */
+    /* Offset 128 (0x80): lock-free PSO / shader compilation status for host UI */
+    volatile uint32_t pso_active;         /* threads currently inside PSO / StateObject / VkPipeline compile */
+    volatile uint32_t pso_queued;         /* async D3D12 PSO jobs queued in g_pso_q_head */
+    volatile uint32_t pso_compiled_total; /* cumulative compiled pipelines/PSOs in current session */
+    volatile uint32_t pso_last_ms;        /* guest CLOCK_MONOTONIC ms (| 1U) of last PSO compile activity */
+    volatile uint32_t guest_mono_ms;      /* guest CLOCK_MONOTONIC ms (| 1U) heartbeat updated every 100 ms */
 };
 
 /* Host-to-guest optional env var forwarding block inside the 64 KiB control page */
